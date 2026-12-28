@@ -5,4 +5,5 @@ without being rebuilt.
 Drawing in a window with a `WindowOptions::owner` no longer takes entities
 away from the window they are already in, and `Window::on_unhandled_action`
 receives actions that nothing in the window handled.
-`App::pin_entity_tree` pins an entity together with everything it created.
+`App::pin_entity_tree` pins an entity together with everything it created, and
+`App::unpin_entity_tree` reverses it.

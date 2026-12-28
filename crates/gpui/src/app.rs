@@ -979,10 +979,24 @@ pub(crate) type Activate = Box<dyn FnOnce()>;
 /// The chain of entities that led to an entity being created.
 struct Lineage {
     entity_id: EntityId,
+    released: Cell<bool>,
     creator: RefCell<Option<Rc<Lineage>>>,
 }
 
 impl Lineage {
+    /// Unlinks released creators. No one can pin their trees anymore, and keeping
+    /// them would grow without bound where entities replace their creators.
+    fn skip_released_creators(&self) {
+        let mut creator = self.creator.borrow().clone();
+        while creator
+            .as_ref()
+            .is_some_and(|lineage| lineage.released.get())
+        {
+            creator = creator.and_then(|lineage| lineage.creator.borrow().clone());
+        }
+        *self.creator.borrow_mut() = creator;
+    }
+
     fn descends_from(&self, ancestor: EntityId) -> bool {
         let mut creator = self.creator.borrow().clone();
         while let Some(lineage) = creator {
@@ -2584,7 +2598,9 @@ impl App {
                 self.window_invalidators_by_entity.remove(&entity_id);
                 self.current_window_by_entity.remove(&entity_id);
                 drop(self.window_bindings.remove(&entity_id));
-                self.lineage_by_entity.remove(&entity_id);
+                if let Some(lineage) = self.lineage_by_entity.remove(&entity_id) {
+                    lineage.released.set(true);
+                }
                 self.pinned_tree_members.remove(&entity_id);
                 for release_callback in self.release_listeners.remove(&entity_id) {
                     release_callback(entity.as_mut(), self);
@@ -2746,9 +2762,15 @@ impl App {
         if let Some(lineage) = self.lineage_by_entity.get(&root) {
             lineage.creator.borrow_mut().take();
         }
-        if !self.pinned_tree_members.contains(&root) {
-            return;
+        if self.pinned_tree_members.contains(&root) {
+            self.unpin_entity_tree(root, window);
         }
+    }
+
+    /// Reverses [`App::pin_entity_tree`]: moves the registrations of `root` and
+    /// its descendants to `window`, then lets them follow whichever window draws
+    /// them again. Entities that are not part of a pinned tree are left alone.
+    pub fn unpin_entity_tree(&mut self, root: EntityId, window: AnyWindowHandle) {
         let mut members = self
             .lineage_by_entity
             .iter()
@@ -2760,6 +2782,10 @@ impl App {
             if self.pinned_tree_members.remove(&entity_id) {
                 self.pin_entity(entity_id, window);
                 self.defer(move |cx| {
+                    // Pinned again in the meantime.
+                    if cx.pinned_tree_members.contains(&entity_id) {
+                        return;
+                    }
                     cx.pinned_window_by_entity.remove(&entity_id);
                     if cx.windows.contains_key(window.window_id()) {
                         cx.current_window_by_entity
@@ -2776,10 +2802,14 @@ impl App {
         let creator = self.current_entity;
         let creator_lineage =
             creator.and_then(|creator| self.lineage_by_entity.get(&creator).cloned());
+        if let Some(lineage) = &creator_lineage {
+            lineage.skip_released_creators();
+        }
         self.lineage_by_entity.insert(
             entity_id,
             Rc::new(Lineage {
                 entity_id,
+                released: Cell::new(false),
                 creator: RefCell::new(creator_lineage),
             }),
         );
@@ -4615,6 +4645,49 @@ mod test {
             assert_eq!(pinned(&later, cx), None);
             cx.update(|cx| cx.pin_entity_tree(root.entity_id(), second.into()));
             assert_eq!(pinned(&grandchild, cx), None);
+        }
+
+        #[gpui::test]
+        fn unpinned_trees_follow_the_window_that_draws_them(cx: &mut TestAppContext) {
+            let first = cx.add_window(|_, _| Root(None));
+            let second = cx.add_window(|_, _| Root(None));
+            let root = cx.new(|_| Model);
+            let child = root.update(cx, |_, cx| cx.new(|_| Model));
+            cx.update(|cx| cx.pin_entity_tree(root.entity_id(), second.into()));
+            cx.update(|cx| cx.unpin_entity_tree(root.entity_id(), first.into()));
+            assert_eq!(cx.update(|cx| cx.pinned_window(child.entity_id())), None);
+
+            cx.update(|cx| {
+                cx.pin_entity_tree(root.entity_id(), second.into());
+                cx.unpin_entity_tree(root.entity_id(), first.into());
+                cx.pin_entity_tree(root.entity_id(), second.into());
+            });
+            assert_eq!(
+                cx.update(|cx| cx.pinned_window(child.entity_id())),
+                Some(second.into())
+            );
+        }
+
+        #[gpui::test]
+        fn released_creators_are_not_retained(cx: &mut TestAppContext) {
+            let mut latest = cx.new(|_| Model);
+            for _ in 0..10 {
+                latest = latest.update(cx, |_, cx| cx.new(|_| Model));
+                // Releases the previous entity.
+                cx.update(|_| {});
+            }
+            cx.update(|cx| {
+                let mut chain_length = 0;
+                let mut creator = cx.lineage_by_entity[&latest.entity_id()]
+                    .creator
+                    .borrow()
+                    .clone();
+                while let Some(lineage) = creator {
+                    chain_length += 1;
+                    creator = lineage.creator.borrow().clone();
+                }
+                assert!(chain_length <= 2, "{chain_length}");
+            });
         }
 
         #[gpui::test]
