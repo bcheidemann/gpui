@@ -9,8 +9,10 @@ use gpui_util::Deferred;
 use std::{
     any::{Any, TypeId},
     borrow::{Borrow, BorrowMut},
+    cell::RefCell,
     future::Future,
     ops,
+    rc::Rc,
 };
 
 use super::{App, AsyncWindowContext, Entity, KeystrokeEvent};
@@ -366,8 +368,13 @@ impl<'a, T: 'static> Context<'a, T> {
         window: &Window,
         on_release: impl FnOnce(&mut T, &mut Window, &mut App) + 'static,
     ) -> Subscription {
-        let entity = self.entity();
-        self.app.observe_release_in(&entity, window, on_release)
+        let entity_id = self.entity_id();
+        let window_handle = window.handle;
+        self.app.observe_release(&self.entity(), move |entity, cx| {
+            cx.home_window(entity_id, window_handle)
+                .update(cx, |_, window, cx| on_release(entity, window, cx))
+                .ok();
+        })
     }
 
     /// Register a callback to be invoked when the given Entity is released.
@@ -382,42 +389,73 @@ impl<'a, T: 'static> Context<'a, T> {
         T2: 'static,
     {
         let observer = self.weak_entity();
-        self.app
-            .observe_release_in(observed, window, move |observed, window, cx| {
-                observer
-                    .update(cx, |observer, cx| {
-                        on_release(observer, observed, window, cx)
-                    })
-                    .ok();
-            })
+        let observer_id = self.entity_id();
+        let window_handle = window.handle;
+        self.app.observe_release(observed, move |observed, cx| {
+            cx.home_window(observer_id, window_handle)
+                .update(cx, |_, window, cx| {
+                    observer
+                        .update(cx, |observer, cx| {
+                            on_release(observer, observed, window, cx)
+                        })
+                        .ok();
+                })
+                .ok();
+        })
     }
 
     /// Register a callback to be invoked when the window is resized.
     pub fn observe_window_bounds(
         &self,
         window: &mut Window,
-        mut callback: impl FnMut(&mut T, &mut Window, &mut Context<T>) + 'static,
+        callback: impl FnMut(&mut T, &mut Window, &mut Context<T>) + 'static,
     ) -> Subscription {
         let view = self.weak_entity();
-        window.bounds_observers.insert(Box::new(move |window, cx| {
-            view.update(cx, |view, cx| callback(view, window, cx))
-                .is_ok()
-        }))
+        let callback = Rc::new(RefCell::new(callback));
+        let (subscription, activate) =
+            self.app
+                .bind_to_window(self.entity_id(), window, move |window| {
+                    let view = view.clone();
+                    let callback = callback.clone();
+                    let (subscription, activate) =
+                        window
+                            .bounds_observers
+                            .insert_pending(Box::new(move |window, cx| {
+                                let mut callback = RefCell::borrow_mut(&callback);
+                                view.update(cx, |view, cx| callback(view, window, cx))
+                                    .is_ok()
+                            }));
+                    (subscription, Box::new(activate))
+                });
+        activate();
+        subscription
     }
 
     /// Register a callback to be invoked when the window is activated or deactivated.
     pub fn observe_window_activation(
         &self,
         window: &mut Window,
-        mut callback: impl FnMut(&mut T, &mut Window, &mut Context<T>) + 'static,
+        callback: impl FnMut(&mut T, &mut Window, &mut Context<T>) + 'static,
     ) -> Subscription {
         let view = self.weak_entity();
-        window
-            .activation_observers
-            .insert(Box::new(move |window, cx| {
-                view.update(cx, |view, cx| callback(view, window, cx))
-                    .is_ok()
-            }))
+        let callback = Rc::new(RefCell::new(callback));
+        let (subscription, activate) =
+            self.app
+                .bind_to_window(self.entity_id(), window, move |window| {
+                    let view = view.clone();
+                    let callback = callback.clone();
+                    let (subscription, activate) =
+                        window
+                            .activation_observers
+                            .insert_pending(Box::new(move |window, cx| {
+                                let mut callback = RefCell::borrow_mut(&callback);
+                                view.update(cx, |view, cx| callback(view, window, cx))
+                                    .is_ok()
+                            }));
+                    (subscription, Box::new(activate))
+                });
+        activate();
+        subscription
     }
 
     /// Registers a callback to be invoked when the window's visibility changes
@@ -425,30 +463,53 @@ impl<'a, T: 'static> Context<'a, T> {
     pub fn observe_window_visibility(
         &self,
         window: &mut Window,
-        mut callback: impl FnMut(&mut T, WindowVisibility, &mut Window, &mut Context<T>) + 'static,
+        callback: impl FnMut(&mut T, WindowVisibility, &mut Window, &mut Context<T>) + 'static,
     ) -> Subscription {
         let view = self.weak_entity();
-        window
-            .visibility_observers
-            .insert(Box::new(move |visibility, window, cx| {
-                view.update(cx, |view, cx| callback(view, visibility, window, cx))
-                    .is_ok()
-            }))
+        let callback = Rc::new(RefCell::new(callback));
+        let (subscription, activate) =
+            self.app
+                .bind_to_window(self.entity_id(), window, move |window| {
+                    let view = view.clone();
+                    let callback = callback.clone();
+                    let (subscription, activate) = window.visibility_observers.insert_pending(
+                        Box::new(move |visibility, window, cx| {
+                            let mut callback = RefCell::borrow_mut(&callback);
+                            view.update(cx, |view, cx| callback(view, visibility, window, cx))
+                                .is_ok()
+                        }),
+                    );
+                    (subscription, Box::new(activate))
+                });
+        activate();
+        subscription
     }
 
     /// Registers a callback to be invoked when the window appearance changes.
     pub fn observe_window_appearance(
         &self,
         window: &mut Window,
-        mut callback: impl FnMut(&mut T, &mut Window, &mut Context<T>) + 'static,
+        callback: impl FnMut(&mut T, &mut Window, &mut Context<T>) + 'static,
     ) -> Subscription {
         let view = self.weak_entity();
-        window
-            .appearance_observers
-            .insert(Box::new(move |window, cx| {
-                view.update(cx, |view, cx| callback(view, window, cx))
-                    .is_ok()
-            }))
+        let callback = Rc::new(RefCell::new(callback));
+        let (subscription, activate) =
+            self.app
+                .bind_to_window(self.entity_id(), window, move |window| {
+                    let view = view.clone();
+                    let callback = callback.clone();
+                    let (subscription, activate) =
+                        window
+                            .appearance_observers
+                            .insert_pending(Box::new(move |window, cx| {
+                                let mut callback = RefCell::borrow_mut(&callback);
+                                view.update(cx, |view, cx| callback(view, window, cx))
+                                    .is_ok()
+                            }));
+                    (subscription, Box::new(activate))
+                });
+        activate();
+        subscription
     }
 
     /// Registers a callback invoked when the window moves to another display
@@ -457,28 +518,53 @@ impl<'a, T: 'static> Context<'a, T> {
     pub fn observe_window_display(
         &self,
         window: &mut Window,
-        mut callback: impl FnMut(&mut T, &mut Window, &mut Context<T>) + 'static,
+        callback: impl FnMut(&mut T, &mut Window, &mut Context<T>) + 'static,
     ) -> Subscription {
         let view = self.weak_entity();
-        window.display_observers.insert(Box::new(move |window, cx| {
-            view.update(cx, |view, cx| callback(view, window, cx))
-                .is_ok()
-        }))
+        let callback = Rc::new(RefCell::new(callback));
+        let (subscription, activate) =
+            self.app
+                .bind_to_window(self.entity_id(), window, move |window| {
+                    let view = view.clone();
+                    let callback = callback.clone();
+                    let (subscription, activate) =
+                        window
+                            .display_observers
+                            .insert_pending(Box::new(move |window, cx| {
+                                let mut callback = RefCell::borrow_mut(&callback);
+                                view.update(cx, |view, cx| callback(view, window, cx))
+                                    .is_ok()
+                            }));
+                    (subscription, Box::new(activate))
+                });
+        activate();
+        subscription
     }
 
     /// Registers a callback to be invoked when the window button layout changes.
     pub fn observe_button_layout_changed(
         &self,
         window: &mut Window,
-        mut callback: impl FnMut(&mut T, &mut Window, &mut Context<T>) + 'static,
+        callback: impl FnMut(&mut T, &mut Window, &mut Context<T>) + 'static,
     ) -> Subscription {
         let view = self.weak_entity();
-        window
-            .button_layout_observers
-            .insert(Box::new(move |window, cx| {
-                view.update(cx, |view, cx| callback(view, window, cx))
-                    .is_ok()
-            }))
+        let callback = Rc::new(RefCell::new(callback));
+        let (subscription, activate) =
+            self.app
+                .bind_to_window(self.entity_id(), window, move |window| {
+                    let view = view.clone();
+                    let callback = callback.clone();
+                    let (subscription, activate) = window.button_layout_observers.insert_pending(
+                        Box::new(move |window, cx| {
+                            let mut callback = RefCell::borrow_mut(&callback);
+                            view.update(cx, |view, cx| callback(view, window, cx))
+                                .is_ok()
+                        }),
+                    );
+                    (subscription, Box::new(activate))
+                });
+        activate();
+        subscription
     }
 
     /// Registers a callback for [`App::observe_keystrokes`] that updates this entity.
@@ -502,15 +588,26 @@ impl<'a, T: 'static> Context<'a, T> {
     pub fn observe_pending_input(
         &self,
         window: &mut Window,
-        mut callback: impl FnMut(&mut T, &mut Window, &mut Context<T>) + 'static,
+        callback: impl FnMut(&mut T, &mut Window, &mut Context<T>) + 'static,
     ) -> Subscription {
         let view = self.weak_entity();
-        window
-            .pending_input_observers
-            .insert(Box::new(move |window, cx| {
-                view.update(cx, |view, cx| callback(view, window, cx))
-                    .is_ok()
-            }))
+        let callback = Rc::new(RefCell::new(callback));
+        let (subscription, activate) =
+            self.app
+                .bind_to_window(self.entity_id(), window, move |window| {
+                    let view = view.clone();
+                    let callback = callback.clone();
+                    let (subscription, activate) = window.pending_input_observers.insert_pending(
+                        Box::new(move |window, cx| {
+                            let mut callback = RefCell::borrow_mut(&callback);
+                            view.update(cx, |view, cx| callback(view, window, cx))
+                                .is_ok()
+                        }),
+                    );
+                    (subscription, Box::new(activate))
+                });
+        activate();
+        subscription
     }
 
     /// Register a listener to be called when the given focus handle receives focus.
@@ -519,19 +616,28 @@ impl<'a, T: 'static> Context<'a, T> {
         &mut self,
         handle: &FocusHandle,
         window: &mut Window,
-        mut listener: impl FnMut(&mut T, &mut Window, &mut Context<T>) + 'static,
+        listener: impl FnMut(&mut T, &mut Window, &mut Context<T>) + 'static,
     ) -> Subscription {
         let view = self.weak_entity();
         let focus_id = handle.id;
+        let listener = Rc::new(RefCell::new(listener));
         let (subscription, activate) =
-            window.new_focus_listener(Box::new(move |event, window, cx| {
-                view.update(cx, |view, cx| {
-                    if event.gained_focus(focus_id) {
-                        listener(view, window, cx)
-                    }
-                })
-                .is_ok()
-            }));
+            self.app
+                .bind_to_window(self.entity_id(), window, move |window| {
+                    let view = view.clone();
+                    let listener = listener.clone();
+                    let (subscription, activate) =
+                        window.new_focus_listener(Box::new(move |event, window, cx| {
+                            let mut listener = RefCell::borrow_mut(&listener);
+                            view.update(cx, |view, cx| {
+                                if event.gained_focus(focus_id) {
+                                    listener(view, window, cx)
+                                }
+                            })
+                            .is_ok()
+                        }));
+                    (subscription, Box::new(activate))
+                });
         self.defer(|_| activate());
         subscription
     }
@@ -543,19 +649,28 @@ impl<'a, T: 'static> Context<'a, T> {
         &mut self,
         handle: &FocusHandle,
         window: &mut Window,
-        mut listener: impl FnMut(&mut T, &mut Window, &mut Context<T>) + 'static,
+        listener: impl FnMut(&mut T, &mut Window, &mut Context<T>) + 'static,
     ) -> Subscription {
         let view = self.weak_entity();
         let focus_id = handle.id;
+        let listener = Rc::new(RefCell::new(listener));
         let (subscription, activate) =
-            window.new_focus_listener(Box::new(move |event, window, cx| {
-                view.update(cx, |view, cx| {
-                    if event.is_focus_in(focus_id) {
-                        listener(view, window, cx)
-                    }
-                })
-                .is_ok()
-            }));
+            self.app
+                .bind_to_window(self.entity_id(), window, move |window| {
+                    let view = view.clone();
+                    let listener = listener.clone();
+                    let (subscription, activate) =
+                        window.new_focus_listener(Box::new(move |event, window, cx| {
+                            let mut listener = RefCell::borrow_mut(&listener);
+                            view.update(cx, |view, cx| {
+                                if event.is_focus_in(focus_id) {
+                                    listener(view, window, cx)
+                                }
+                            })
+                            .is_ok()
+                        }));
+                    (subscription, Box::new(activate))
+                });
         self.defer(|_| activate());
         subscription
     }
@@ -566,19 +681,28 @@ impl<'a, T: 'static> Context<'a, T> {
         &mut self,
         handle: &FocusHandle,
         window: &mut Window,
-        mut listener: impl FnMut(&mut T, &mut Window, &mut Context<T>) + 'static,
+        listener: impl FnMut(&mut T, &mut Window, &mut Context<T>) + 'static,
     ) -> Subscription {
         let view = self.weak_entity();
         let focus_id = handle.id;
+        let listener = Rc::new(RefCell::new(listener));
         let (subscription, activate) =
-            window.new_focus_listener(Box::new(move |event, window, cx| {
-                view.update(cx, |view, cx| {
-                    if event.lost_focus(focus_id) {
-                        listener(view, window, cx)
-                    }
-                })
-                .is_ok()
-            }));
+            self.app
+                .bind_to_window(self.entity_id(), window, move |window| {
+                    let view = view.clone();
+                    let listener = listener.clone();
+                    let (subscription, activate) =
+                        window.new_focus_listener(Box::new(move |event, window, cx| {
+                            let mut listener = RefCell::borrow_mut(&listener);
+                            view.update(cx, |view, cx| {
+                                if event.lost_focus(focus_id) {
+                                    listener(view, window, cx)
+                                }
+                            })
+                            .is_ok()
+                        }));
+                    (subscription, Box::new(activate))
+                });
         self.defer(|_| activate());
         subscription
     }
@@ -590,14 +714,23 @@ impl<'a, T: 'static> Context<'a, T> {
     pub fn on_focus_lost(
         &mut self,
         window: &mut Window,
-        mut listener: impl FnMut(&mut T, &mut Window, &mut Context<T>) + 'static,
+        listener: impl FnMut(&mut T, &mut Window, &mut Context<T>) + 'static,
     ) -> Subscription {
         let view = self.weak_entity();
+        let listener = Rc::new(RefCell::new(listener));
         let (subscription, activate) =
-            window.new_focus_lost_listener(Box::new(move |window, cx| {
-                view.update(cx, |view, cx| listener(view, window, cx))
-                    .is_ok()
-            }));
+            self.app
+                .bind_to_window(self.entity_id(), window, move |window| {
+                    let view = view.clone();
+                    let listener = listener.clone();
+                    let (subscription, activate) =
+                        window.new_focus_lost_listener(Box::new(move |window, cx| {
+                            let mut listener = RefCell::borrow_mut(&listener);
+                            view.update(cx, |view, cx| listener(view, window, cx))
+                                .is_ok()
+                        }));
+                    (subscription, Box::new(activate))
+                });
         self.defer(|_| activate());
         subscription
     }
@@ -608,19 +741,28 @@ impl<'a, T: 'static> Context<'a, T> {
         &mut self,
         handle: &FocusHandle,
         window: &mut Window,
-        mut listener: impl FnMut(&mut T, FocusOutEvent, &mut Window, &mut Context<T>) + 'static,
+        listener: impl FnMut(&mut T, FocusOutEvent, &mut Window, &mut Context<T>) + 'static,
     ) -> Subscription {
         let view = self.weak_entity();
         let focus_id = handle.id;
+        let listener = Rc::new(RefCell::new(listener));
         let (subscription, activate) =
-            window.new_focus_listener(Box::new(move |event, window, cx| {
-                view.update(cx, |view, cx| {
-                    if let Some(event) = event.focus_out(focus_id, cx) {
-                        listener(view, event, window, cx)
-                    }
-                })
-                .is_ok()
-            }));
+            self.app
+                .bind_to_window(self.entity_id(), window, move |window| {
+                    let view = view.clone();
+                    let listener = listener.clone();
+                    let (subscription, activate) =
+                        window.new_focus_listener(Box::new(move |event, window, cx| {
+                            let mut listener = RefCell::borrow_mut(&listener);
+                            view.update(cx, |view, cx| {
+                                if let Some(event) = event.focus_out(focus_id, cx) {
+                                    listener(view, event, window, cx)
+                                }
+                            })
+                            .is_ok()
+                        }));
+                    (subscription, Box::new(activate))
+                });
         self.defer(|_| activate());
         subscription
     }
@@ -637,7 +779,11 @@ impl<'a, T: 'static> Context<'a, T> {
         AsyncFn: AsyncFnOnce(WeakEntity<T>, &mut AsyncWindowContext) -> R + 'static,
     {
         let view = self.weak_entity();
-        window.spawn(self, async move |cx| f(view, cx).await)
+        let entity_id = self.entity_id();
+        window.spawn(self, async move |cx| {
+            let mut cx = cx.clone().owned_by(entity_id);
+            f(view, &mut cx).await
+        })
     }
 
     /// Schedule a future to be run asynchronously with the given priority.
@@ -657,7 +803,11 @@ impl<'a, T: 'static> Context<'a, T> {
         AsyncFn: AsyncFnOnce(WeakEntity<T>, &mut AsyncWindowContext) -> R + 'static,
     {
         let view = self.weak_entity();
-        window.spawn_with_priority(priority, self, async move |cx| f(view, cx).await)
+        let entity_id = self.entity_id();
+        window.spawn_with_priority(priority, self, async move |cx| {
+            let mut cx = cx.clone().owned_by(entity_id);
+            f(view, &mut cx).await
+        })
     }
 
     /// Register a callback to be invoked when the given global state changes.
@@ -668,6 +818,7 @@ impl<'a, T: 'static> Context<'a, T> {
     ) -> Subscription {
         let window_handle = window.handle;
         let view = self.weak_entity();
+        let entity_id = self.entity_id();
         let (subscription, activate) = self.global_observers.insert_pending(
             TypeId::of::<G>(),
             Box::new(move |cx| {
@@ -678,6 +829,7 @@ impl<'a, T: 'static> Context<'a, T> {
                 // If the window is unavailable (e.g. temporarily taken during a
                 // nested update, or already closed), skip this notification but
                 // keep the observer alive so it can fire on future changes.
+                let window_handle = cx.home_window(entity_id, window_handle);
                 let Ok(entity_alive) = window_handle.update(cx, |_, window, cx| {
                     view.update(cx, |view, cx| f(view, window, cx)).is_ok()
                 }) else {

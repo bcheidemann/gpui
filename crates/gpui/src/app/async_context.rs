@@ -295,16 +295,40 @@ pub struct AsyncWindowContext {
     #[deref_mut]
     app: AsyncApp,
     window: AnyWindowHandle,
+    owner: Option<EntityId>,
 }
 
 impl AsyncWindowContext {
     pub(crate) fn new_context(app: AsyncApp, window: AnyWindowHandle) -> Self {
-        Self { app, window }
+        Self {
+            app,
+            window,
+            owner: None,
+        }
+    }
+
+    /// Makes this context follow `entity_id` if it is pinned to another window.
+    pub(crate) fn owned_by(mut self, entity_id: EntityId) -> Self {
+        self.owner = Some(entity_id);
+        self
+    }
+
+    fn target_window(&self) -> AnyWindowHandle {
+        let Some((owner, app)) = self.owner.zip(self.app.app.upgrade()) else {
+            return self.window;
+        };
+        // The app is already mutably borrowed if this is called during an update.
+        app.app
+            .try_borrow()
+            .map_or(self.window, |app| app.home_window(owner, self.window))
     }
 
     /// Get the handle of the window this context is associated with.
+    ///
+    /// For a context created by [`Context::spawn_in`], this is the window the
+    /// entity is pinned to by [`App::pin_entity`], if any.
     pub fn window_handle(&self) -> AnyWindowHandle {
-        self.window
+        self.target_window()
     }
 
     /// A convenience method for [`App::update_window`].
@@ -312,7 +336,7 @@ impl AsyncWindowContext {
     #[track_caller]
     pub fn update<R>(&mut self, update: impl FnOnce(&mut Window, &mut App) -> R) -> Result<R> {
         self.app
-            .update_window(self.window, |_, window, cx| update(window, cx))
+            .update_window(self.target_window(), |_, window, cx| update(window, cx))
     }
 
     /// A convenience method for [`App::update_window`].
@@ -322,13 +346,13 @@ impl AsyncWindowContext {
         &mut self,
         update: impl FnOnce(AnyView, &mut Window, &mut App) -> R,
     ) -> Result<R> {
-        self.app.update_window(self.window, update)
+        self.app.update_window(self.target_window(), update)
     }
 
     /// A convenience method for [`Window::on_next_frame`].
     pub fn on_next_frame(&mut self, f: impl FnOnce(&mut Window, &mut App) + 'static) {
         self.app
-            .update_window(self.window, |_, window, _| window.on_next_frame(f))
+            .update_window(self.target_window(), |_, window, _| window.on_next_frame(f))
             .ok();
     }
 
@@ -338,7 +362,9 @@ impl AsyncWindowContext {
         read: impl FnOnce(&G, &Window, &App) -> R,
     ) -> Result<R> {
         self.app
-            .update_window(self.window, |_, window, cx| read(cx.global(), window, cx))
+            .update_window(self.target_window(), |_, window, cx| {
+                read(cx.global(), window, cx)
+            })
     }
 
     /// A convenience method for [`App::update_global`](BorrowAppContext::update_global).
@@ -350,9 +376,10 @@ impl AsyncWindowContext {
     where
         G: Global,
     {
-        self.app.update_window(self.window, |_, window, cx| {
-            cx.update_global(|global, cx| update(global, window, cx))
-        })
+        self.app
+            .update_window(self.target_window(), |_, window, cx| {
+                cx.update_global(|global, cx| update(global, window, cx))
+            })
     }
 
     /// Schedule a future to be executed on the main thread. This is used for collecting
@@ -383,7 +410,7 @@ impl AsyncWindowContext {
         T: Clone + Into<PromptButton>,
     {
         self.app
-            .update_window(self.window, |_, window, cx| {
+            .update_window(self.target_window(), |_, window, cx| {
                 window.prompt(level, message, detail, answers, cx)
             })
             .unwrap_or_else(|_| oneshot::channel().1)
@@ -396,7 +423,7 @@ impl AppContext for AsyncWindowContext {
         T: 'static,
     {
         let mut build_entity = Some(build_entity);
-        match self.app.update_window(self.window, |_, _, cx| {
+        match self.app.update_window(self.target_window(), |_, _, cx| {
             cx.new(
                 build_entity
                     .take()
@@ -422,7 +449,7 @@ impl AppContext for AsyncWindowContext {
         build_entity: impl FnOnce(&mut Context<T>) -> T,
     ) -> Entity<T> {
         let mut args = Some((reservation, build_entity));
-        match self.app.update_window(self.window, |_, _, cx| {
+        match self.app.update_window(self.target_window(), |_, _, cx| {
             let (reservation, build_entity) = args.take().expect("args are taken exactly once");
             cx.insert_entity(reservation, build_entity)
         }) {
@@ -508,16 +535,17 @@ impl VisualContext for AsyncWindowContext {
     type Result<T> = Result<T>;
 
     fn window_handle(&self) -> AnyWindowHandle {
-        self.window
+        self.target_window()
     }
 
     fn new_window_entity<T: 'static>(
         &mut self,
         build_entity: impl FnOnce(&mut Window, &mut Context<T>) -> T,
     ) -> Result<Entity<T>> {
-        self.app.update_window(self.window, |_, window, cx| {
-            cx.new(|cx| build_entity(window, cx))
-        })
+        self.app
+            .update_window(self.target_window(), |_, window, cx| {
+                cx.new(|cx| build_entity(window, cx))
+            })
     }
 
     fn update_window_entity<T: 'static, R>(
@@ -540,17 +568,19 @@ impl VisualContext for AsyncWindowContext {
     where
         V: 'static + Render,
     {
-        self.app.update_window(self.window, |_, window, cx| {
-            window.replace_root(cx, build_view)
-        })
+        self.app
+            .update_window(self.target_window(), |_, window, cx| {
+                window.replace_root(cx, build_view)
+            })
     }
 
     fn focus<V>(&mut self, view: &Entity<V>) -> Result<()>
     where
         V: Focusable,
     {
-        self.app.update_window(self.window, |_, window, cx| {
-            view.read(cx).focus_handle(cx).focus(window, cx);
-        })
+        self.app
+            .update_window(self.target_window(), |_, window, cx| {
+                view.read(cx).focus_handle(cx).focus(window, cx);
+            })
     }
 }

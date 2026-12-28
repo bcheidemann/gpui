@@ -1309,7 +1309,8 @@ impl WaylandConnection {
     ) -> anyhow::Result<Box<dyn PlatformWindow>> {
         let mut state = self.0.borrow_mut();
 
-        // Popups name their parent explicitly. Other kinds are parented to the focused window.
+        // Popups name their parent explicitly. Other kinds use their owner, and otherwise the
+        // focused window.
         let (parent, popup_grab) = match &params.kind {
             WindowKind::AnchoredPopup(options) => {
                 let parent = state
@@ -1331,7 +1332,17 @@ impl WaylandConnection {
                 });
                 (Some(parent), popup_grab.flatten())
             }
-            _ => (state.keyboard_focused_window.clone(), None),
+            _ => {
+                let parent = match params.owner {
+                    Some(owner) => state
+                        .windows
+                        .values()
+                        .find(|window| window.handle() == owner)
+                        .cloned(),
+                    None => state.keyboard_focused_window.clone(),
+                };
+                (parent, None)
+            }
         };
 
         let target_output = params.display_id.and_then(|display_id| {
