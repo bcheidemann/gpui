@@ -1651,6 +1651,7 @@ impl App {
         &mut self,
         window_handle: AnyWindowHandle,
         invalidator: WindowInvalidator,
+        has_owner: bool,
     ) {
         let entities = self.entities.take_accessed();
         let mut tracked_entities =
@@ -1667,8 +1668,16 @@ impl App {
                 .entry(*entity)
                 .or_default()
                 .insert(window_handle.id, invalidator.clone());
-            self.current_window_by_entity
-                .insert(*entity, window_handle.id);
+            // An owned window is secondary to its owner and reads much of the
+            // same state, so drawing there must not take entities away.
+            if has_owner {
+                self.current_window_by_entity
+                    .entry(*entity)
+                    .or_insert(window_handle.id);
+            } else {
+                self.current_window_by_entity
+                    .insert(*entity, window_handle.id);
+            }
         }
         tracked_entities.clear();
         tracked_entities.extend(entities.iter().copied());
@@ -4455,6 +4464,35 @@ mod test {
                 })
                 .unwrap();
             cx.run_until_parked();
+        }
+
+        #[gpui::test]
+        fn owned_window_does_not_take_entities(cx: &mut TestAppContext) {
+            struct Reader(Entity<Model>);
+            impl Render for Reader {
+                fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                    self.0.read(cx);
+                    div()
+                }
+            }
+            let entity = cx.new(|_| Model);
+            let owner = cx.add_window(|_, _| Reader(entity.clone()));
+            cx.run_until_parked();
+            cx.update(|cx| {
+                let options = WindowOptions {
+                    owner: Some(owner.into()),
+                    ..Default::default()
+                };
+                let entity = entity.clone();
+                cx.open_window_sync(options, |_, cx| cx.new(|_| Reader(entity)))
+            })
+            .unwrap();
+            cx.run_until_parked();
+
+            let current_window = cx.update(|cx| {
+                cx.with_window(entity.entity_id(), |window, _| window.window_handle())
+            });
+            assert_eq!(current_window, Some(owner.into()));
         }
 
         #[gpui::test]

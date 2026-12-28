@@ -28,6 +28,11 @@ impl Window {
         if cx.is_propagating() {
             cx.dispatch_global_action_phase(action, DispatchPhase::Bubble, Some(self));
         }
+        if cx.is_propagating()
+            && let Some(listener) = self.unhandled_action_listener.clone()
+        {
+            listener(action, self, cx);
+        }
 
         if !cx.is_propagating()
             && cx.cursor_hide_mode == CursorHideMode::OnTypingAndAction
