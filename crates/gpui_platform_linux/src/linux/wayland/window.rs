@@ -138,8 +138,6 @@ pub(super) struct WaylandWindowState {
     presentation: PresentationState,
     pending_frame_callback: Option<wl_callback::WlCallback>,
     in_progress_configure: Option<InProgressConfigure>,
-    /// Set until an owned window has repeated `set_parent` on its first configure.
-    pending_owner: bool,
     resize_throttle: bool,
     in_progress_window_controls: Option<WindowControls>,
     window_controls: WindowControls,
@@ -265,10 +263,7 @@ impl WaylandSurfaceState {
         let toplevel = xdg_surface.get_toplevel(&globals.qh, surface.id());
         let xdg_parent = parent.as_ref().and_then(|w| w.toplevel());
 
-        if params.owner.is_some()
-            || params.kind == WindowKind::Floating
-            || params.kind == WindowKind::Dialog
-        {
+        if params.kind == WindowKind::Floating || params.kind == WindowKind::Dialog {
             toplevel.set_parent(xdg_parent.as_ref());
         }
 
@@ -679,7 +674,6 @@ impl WaylandWindowState {
             tiling: Tiling::default(),
             window_bounds: bounds,
             in_progress_configure: None,
-            pending_owner: options.owner.is_some(),
             resize_throttle: false,
             client,
             appearance,
@@ -1112,21 +1106,6 @@ impl WaylandWindowStatePtr {
         }
     }
 
-    // The compositor ignores a parent that is not mapped yet, which an owner opened just
-    // before this window may not have been. Its configure precedes ours, so by now it is.
-    fn apply_pending_owner(&self) {
-        let mut state = self.state.borrow_mut();
-        if !std::mem::take(&mut state.pending_owner) {
-            return;
-        }
-        let owner = state.parent.as_ref().and_then(|owner| owner.toplevel());
-        if let Some(toplevel) = state.surface_state.toplevel()
-            && let Some(owner) = owner.filter(|owner| owner.is_alive())
-        {
-            toplevel.set_parent(Some(&owner));
-        }
-    }
-
     pub(crate) fn handle_xdg_surface_event(&self, event: xdg_surface::Event) {
         if let xdg_surface::Event::Configure { serial } = event {
             {
@@ -1141,7 +1120,6 @@ impl WaylandWindowStatePtr {
                     }
                 }
             }
-            self.apply_pending_owner();
             {
                 let mut state = self.state.borrow_mut();
 

@@ -23,11 +23,17 @@ impl App {
     }
 
     /// Checks if the given action is bound in the current context, as defined by the app's current focus,
-    /// the bindings in the element tree, and any global action listeners.
+    /// the bindings in the element tree, any global action listeners, and
+    /// [`Window::on_unhandled_action_availability`].
     pub fn is_action_available(&mut self, action: &dyn Action) -> bool {
         if let Some(window) = self.active_window()
-            && let Ok(available) =
-                window.update(self, |_, window, cx| window.is_action_available(action, cx))
+            && let Ok(available) = window.update(self, |_, window, cx| {
+                window.is_action_available(action, cx)
+                    || window
+                        .unhandled_action_availability
+                        .clone()
+                        .is_some_and(|is_available| is_available(action, window, cx))
+            })
         {
             return available;
         }

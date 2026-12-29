@@ -1719,16 +1719,10 @@ impl X11Client {
         params: WindowParams,
     ) -> anyhow::Result<Box<dyn PlatformWindow>> {
         let mut state = self.0.borrow_mut();
-        let parent_window = match params.owner {
-            Some(owner) => state
-                .windows
-                .values()
-                .find(|window| window.handle() == owner),
-            None => state
-                .keyboard_focused_window
-                .and_then(|focused_window| state.windows.get(&focused_window)),
-        }
-        .map(|w| w.window.clone());
+        let parent_window = state
+            .keyboard_focused_window
+            .and_then(|focused_window| state.windows.get(&focused_window))
+            .map(|w| w.window.clone());
         let x_window = state
             .xcb_connection
             .generate_id()

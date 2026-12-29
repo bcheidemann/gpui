@@ -2880,14 +2880,14 @@ pub struct WindowOptions {
     /// The kind of window to create
     pub kind: WindowKind,
 
-    /// A window that the new window belongs to, without blocking it. The window
-    /// manager is asked to keep the new window stacked above its owner and to show
-    /// and hide them together. Closing the owner does not close the new window.
+    /// A window that the new window is secondary to and shares entities with.
+    /// Drawing the new window does not take entities away from the window they are
+    /// already in.
     ///
-    /// Implemented on Wayland (`xdg_toplevel.set_parent`) and X11
-    /// (`WM_TRANSIENT_FOR`) and ignored elsewhere. Window managers may treat it as
-    /// a hint. Ignored for anchored popups and layer shell windows, and if the
-    /// owner is already closed.
+    /// The two are otherwise independent: the window manager is not asked to stack,
+    /// move, show or hide them together, and closing the owner does not close the
+    /// new window. On macOS, an owned window without a `tabbing_identifier` does not
+    /// turn off native tabs for the rest of the app.
     pub owner: Option<AnyWindowHandle>,
 
     /// Whether the window can be moved by the user. When `false`, the user cannot drag
@@ -2983,7 +2983,10 @@ pub struct WindowParams {
     pub kind: WindowKind,
 
     /// See [`WindowOptions::owner`]
-    #[cfg_attr(not(any(target_os = "linux", target_os = "freebsd")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "freebsd", target_os = "macos")),
+        allow(dead_code)
+    )]
     pub owner: Option<AnyWindowHandle>,
 
     /// Whether the window should be movable by the user
