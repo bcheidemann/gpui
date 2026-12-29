@@ -2,7 +2,7 @@ use crate::test;
 use futures::channel::oneshot;
 use gpui::{AppContext, AsyncApp, EmptyView, WindowOptions, px, size};
 use objc2::MainThreadMarker;
-use objc2_app_kit::NSApplication;
+use objc2_app_kit::{NSApplication, NSWindow};
 
 #[test]
 fn runs_on_appkit_main_thread() {
@@ -59,4 +59,44 @@ async fn resize_updates_viewport(cx: &mut AsyncApp) {
         .update(cx, |_, window, _| window.resize(requested))
         .unwrap();
     assert_eq!(resized.await.unwrap(), requested);
+}
+
+#[test]
+async fn owned_window_leaves_native_tabs_on(cx: &mut AsyncApp) {
+    let main = MainThreadMarker::new().expect("native tests must run on the main thread");
+    let owner = cx
+        .open_window(
+            WindowOptions {
+                focus: false,
+                tabbing_identifier: Some("native".into()),
+                ..Default::default()
+            },
+            |_, cx| cx.new(|_| EmptyView),
+        )
+        .await
+        .unwrap();
+    assert!(NSWindow::allowsAutomaticWindowTabbing(main));
+
+    let owned = cx
+        .open_window(
+            WindowOptions {
+                focus: false,
+                owner: Some(owner.into()),
+                ..Default::default()
+            },
+            |_, cx| cx.new(|_| EmptyView),
+        )
+        .await
+        .unwrap();
+    assert!(NSWindow::allowsAutomaticWindowTabbing(main));
+
+    owned
+        .update(cx, |_, window, _| window.set_window_title("owned"))
+        .unwrap();
+    let native_owned = NSApplication::sharedApplication(main)
+        .windows()
+        .into_iter()
+        .find(|window| window.title().to_string() == "owned")
+        .unwrap();
+    assert!(native_owned.parentWindow().is_none());
 }

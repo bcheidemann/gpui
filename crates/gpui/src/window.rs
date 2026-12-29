@@ -1426,6 +1426,7 @@ impl WindowGlyphCache {
 }
 
 type UnhandledActionListener = Rc<dyn Fn(&dyn Action, &mut Window, &mut App)>;
+type UnhandledActionAvailability = Rc<dyn Fn(&dyn Action, &mut Window, &mut App) -> bool>;
 
 /// Holds the state for a specific window.
 pub struct Window {
@@ -1434,6 +1435,7 @@ pub struct Window {
     pub(crate) removed: bool,
     has_owner: bool,
     unhandled_action_listener: Option<UnhandledActionListener>,
+    pub(crate) unhandled_action_availability: Option<UnhandledActionAvailability>,
     pub(crate) platform_window: Box<dyn PlatformWindow>,
     pub(crate) display_id: Option<DisplayId>,
     pub(crate) display_observers: SingleSubscriberSet<AnyObserver>,
@@ -2663,6 +2665,7 @@ impl Window {
             removed: false,
             has_owner: owner.is_some(),
             unhandled_action_listener: None,
+            unhandled_action_availability: None,
             platform_window,
             display_id,
             display_observers: SingleSubscriberSet::new(),
@@ -7740,6 +7743,16 @@ impl Window {
         self.unhandled_action_listener = Some(Rc::new(listener));
     }
 
+    /// Sets how to tell whether the [`Self::on_unhandled_action`] handler would claim an
+    /// action, replacing any previous one. [`App::is_action_available`] asks it about
+    /// actions that nothing in this window handles, for example to enable menu items.
+    pub fn on_unhandled_action_availability(
+        &mut self,
+        is_available: impl Fn(&dyn Action, &mut Window, &mut App) -> bool + 'static,
+    ) {
+        self.unhandled_action_availability = Some(Rc::new(is_available));
+    }
+
     /// Register a callback that can interrupt the closing of the current window based the returned boolean.
     /// If the callback returns false, the window won't be closed.
     pub fn on_window_should_close(
@@ -11655,6 +11668,30 @@ mod tests {
         let window = cx.add_window(|_, _| EmptyView);
         cx.dispatch_action(window.into(), TraceGlobalAction);
         assert_eq!(calls.take(), [3, 2]);
+    }
+
+    #[gpui::test]
+    fn test_action_availability_includes_unhandled_actions(cx: &mut TestAppContext) {
+        actions!(window_test, [ForwardedAction, OtherAction]);
+
+        let window = cx.add_window(|_, _| EmptyView);
+        window
+            .update(cx, |_, window, _| window.activate_window())
+            .expect("window exists");
+        cx.run_until_parked();
+        cx.update(|cx| assert!(!cx.is_action_available(&ForwardedAction)));
+
+        window
+            .update(cx, |_, window, _| {
+                window.on_unhandled_action_availability(|action, _, _| {
+                    action.partial_eq(&ForwardedAction)
+                })
+            })
+            .expect("window exists");
+        cx.update(|cx| {
+            assert!(cx.is_action_available(&ForwardedAction));
+            assert!(!cx.is_action_available(&OtherAction));
+        });
     }
 
     #[gpui::test]

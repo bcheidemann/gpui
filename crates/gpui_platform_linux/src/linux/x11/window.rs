@@ -668,10 +668,7 @@ impl X11WindowState {
                 )?;
             }
 
-            if params.owner.is_some()
-                || params.kind == WindowKind::Floating
-                || params.kind == WindowKind::Dialog
-            {
+            if params.kind == WindowKind::Floating || params.kind == WindowKind::Dialog {
                 if let Some(parent_window) = parent_window.as_ref().map(|w| w.x_window) {
                     // WM_TRANSIENT_FOR hint indicating the main application window. For floating windows, we set
                     // a parent window (WM_TRANSIENT_FOR) such that the window manager knows where to
@@ -834,8 +831,8 @@ impl X11WindowState {
                 size_hints.min_size = Some(min_size_hint(size, scale_factor));
             }
             size_hints.max_size = Some((max_texture_size as i32, max_texture_size as i32));
-            // Window managers place a transient window over its parent unless told
-            // that its position is deliberate.
+            // Window managers choose where to place a window unless told that its
+            // position is deliberate.
             if params.owner.is_some() && params.kind == WindowKind::Normal {
                 size_hints.position = Some((
                     WmSizeHintsSpecification::UserSpecified,

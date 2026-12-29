@@ -46,7 +46,7 @@ use objc2_app_kit::{
     NSViewLayerContentsRedrawPolicy, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
     NSVisualEffectState, NSWindow, NSWindowAnimationBehavior, NSWindowButton,
     NSWindowCollectionBehavior, NSWindowOcclusionState, NSWindowOrderingMode, NSWindowStyleMask,
-    NSWindowTitleVisibility, NSWorkspace,
+    NSWindowTabbingMode, NSWindowTitleVisibility, NSWorkspace,
 };
 use objc2_core_graphics::CGColor;
 use objc2_foundation::{
@@ -1036,6 +1036,7 @@ impl MacWindow {
             window_bounds,
             titlebar,
             kind,
+            owner,
             is_movable,
             app_owns_titlebar_drag,
             is_resizable,
@@ -1059,7 +1060,8 @@ impl MacWindow {
             let allows_automatic_window_tabbing = tabbing_identifier.is_some();
             if allows_automatic_window_tabbing {
                 let () = msg_send![class!(NSWindow), setAllowsAutomaticWindowTabbing: Bool::YES];
-            } else {
+            } else if owner.is_none() {
+                // This is for the whole app, so an owned window must not turn it off.
                 let () = msg_send![class!(NSWindow), setAllowsAutomaticWindowTabbing: Bool::NO];
             }
 
@@ -1272,6 +1274,10 @@ impl MacWindow {
                 .expect("GPUI view state ivar")
                 .load_ptr::<*mut c_void>(&*native_view)
                 .write(Rc::into_raw(window.0.clone()).cast_mut().cast());
+
+            if owner.is_some() && !allows_automatic_window_tabbing {
+                (*native_window.cast::<NSWindow>()).setTabbingMode(NSWindowTabbingMode::Disallowed);
+            }
 
             if let Some(title) = titlebar
                 .as_ref()
