@@ -685,6 +685,14 @@ pub trait PlatformDisplay: Debug {
         self.bounds()
     }
 
+    /// The bounds of the physical monitors this display covers, in the same
+    /// coordinates as [`Self::bounds`]. More than one only where a display
+    /// spans several monitors, as an X11 screen does; monitors of unequal size
+    /// then leave parts of the display that are not visible anywhere.
+    fn monitor_bounds(&self) -> Vec<Bounds<Pixels>> {
+        vec![self.visible_bounds()]
+    }
+
     /// Get the default bounds for this display to place a window
     fn default_bounds(&self) -> Bounds<Pixels> {
         let bounds = self.bounds();
@@ -2872,6 +2880,16 @@ pub struct WindowOptions {
     /// The kind of window to create
     pub kind: WindowKind,
 
+    /// A window that the new window belongs to, without blocking it. The window
+    /// manager is asked to keep the new window stacked above its owner and to show
+    /// and hide them together. Closing the owner does not close the new window.
+    ///
+    /// Implemented on Wayland (`xdg_toplevel.set_parent`) and X11
+    /// (`WM_TRANSIENT_FOR`) and ignored elsewhere. Window managers may treat it as
+    /// a hint. Ignored for anchored popups and layer shell windows, and if the
+    /// owner is already closed.
+    pub owner: Option<AnyWindowHandle>,
+
     /// Whether the window can be moved by the user. When `false`, the user cannot drag
     /// the window (on macOS this sets `NSWindow.isMovable`, which also disables the
     /// Window-menu tiling items); programmatic moves are still allowed.
@@ -2963,6 +2981,10 @@ pub struct WindowParams {
     /// The kind of window to create
     #[cfg_attr(any(target_os = "linux", target_os = "freebsd"), allow(dead_code))]
     pub kind: WindowKind,
+
+    /// See [`WindowOptions::owner`]
+    #[cfg_attr(not(any(target_os = "linux", target_os = "freebsd")), allow(dead_code))]
+    pub owner: Option<AnyWindowHandle>,
 
     /// Whether the window should be movable by the user
     #[cfg_attr(any(target_os = "linux", target_os = "freebsd"), allow(dead_code))]
@@ -3062,6 +3084,7 @@ impl Default for WindowOptions {
             focus: true,
             show: true,
             kind: WindowKind::Normal,
+            owner: None,
             is_movable: true,
             app_owns_titlebar_drag: false,
             inactive_frame_interval: Some(Duration::from_micros(33_333)),

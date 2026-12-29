@@ -974,6 +974,60 @@ impl GpuiMode {
     }
 }
 
+pub(crate) type Activate = Box<dyn FnOnce()>;
+
+/// The chain of entities that led to an entity being created.
+struct Lineage {
+    entity_id: EntityId,
+    released: Cell<bool>,
+    creator: RefCell<Option<Rc<Lineage>>>,
+}
+
+impl Lineage {
+    /// Unlinks released creators. No one can pin their trees anymore, and keeping
+    /// them would grow without bound where entities replace their creators.
+    fn skip_released_creators(&self) {
+        let mut creator = self.creator.borrow().clone();
+        while creator
+            .as_ref()
+            .is_some_and(|lineage| lineage.released.get())
+        {
+            creator = creator.and_then(|lineage| lineage.creator.borrow().clone());
+        }
+        *self.creator.borrow_mut() = creator;
+    }
+
+    fn descends_from(&self, ancestor: EntityId) -> bool {
+        let mut creator = self.creator.borrow().clone();
+        while let Some(lineage) = creator {
+            if lineage.entity_id == ancestor {
+                return true;
+            }
+            creator = lineage.creator.borrow().clone();
+        }
+        false
+    }
+}
+
+/// A listener held by a window on behalf of an entity.
+pub(crate) struct WindowBinding {
+    window: WindowId,
+    _subscription: Subscription,
+    attach: Box<dyn FnMut(&mut Window) -> (Subscription, Activate)>,
+}
+
+impl WindowBinding {
+    fn move_to(&mut self, window: &mut Window) {
+        if self.window != window.handle.id {
+            let (subscription, activate) = (self.attach)(window);
+            // Dropping the old subscription removes the listener from the previous window.
+            self._subscription = subscription;
+            self.window = window.handle.id;
+            activate();
+        }
+    }
+}
+
 /// Contains the state of the full application, and passed as a reference to a variety of callbacks.
 /// Other [Context] derefs to this type.
 /// You need a reference to an `App` to access the state of a [Entity].
@@ -1060,6 +1114,13 @@ pub struct App {
     window_invalidators_by_entity: FxHashMap<EntityId, FxHashMap<WindowId, WindowInvalidator>>,
     tracked_entities: FxHashMap<WindowId, FxHashSet<EntityId>>,
     current_window_by_entity: FxHashMap<EntityId, WindowId>,
+    pinned_window_by_entity: FxHashMap<EntityId, AnyWindowHandle>,
+    window_bindings: SubscriberSet<EntityId, WindowBinding>,
+    /// The entity being built or updated, which new entities descend from.
+    current_entity: Option<EntityId>,
+    lineage_by_entity: FxHashMap<EntityId, Rc<Lineage>>,
+    /// Members of pinned entity trees. Entities they create are pinned with them.
+    pinned_tree_members: FxHashSet<EntityId>,
     #[cfg(any(feature = "inspector", debug_assertions))]
     pub(crate) inspector_renderer: Option<crate::InspectorRenderer>,
     #[cfg(any(feature = "inspector", debug_assertions))]
@@ -1163,6 +1224,11 @@ impl App {
                 tracked_entities: FxHashMap::default(),
                 window_invalidators_by_entity: FxHashMap::default(),
                 current_window_by_entity: FxHashMap::default(),
+                pinned_window_by_entity: FxHashMap::default(),
+                window_bindings: SubscriberSet::new(),
+                current_entity: None,
+                lineage_by_entity: FxHashMap::default(),
+                pinned_tree_members: FxHashSet::default(),
                 event_listeners: SubscriberSet::new(),
                 release_listeners: SubscriberSet::new(),
                 keystroke_observers: SingleSubscriberSet::new(),
@@ -1626,6 +1692,7 @@ impl App {
         &mut self,
         window_handle: AnyWindowHandle,
         invalidator: WindowInvalidator,
+        has_owner: bool,
     ) {
         let entities = self.entities.take_accessed();
         let mut tracked_entities =
@@ -1642,8 +1709,16 @@ impl App {
                 .entry(*entity)
                 .or_default()
                 .insert(window_handle.id, invalidator.clone());
-            self.current_window_by_entity
-                .insert(*entity, window_handle.id);
+            // An owned window is secondary to its owner and reads much of the
+            // same state, so drawing there must not take entities away.
+            if has_owner {
+                self.current_window_by_entity
+                    .entry(*entity)
+                    .or_insert(window_handle.id);
+            } else {
+                self.current_window_by_entity
+                    .insert(*entity, window_handle.id);
+            }
         }
         tracked_entities.clear();
         tracked_entities.extend(entities.iter().copied());
@@ -2522,9 +2597,16 @@ impl App {
                 self.event_listeners.remove(&entity_id);
                 self.window_invalidators_by_entity.remove(&entity_id);
                 self.current_window_by_entity.remove(&entity_id);
+                drop(self.window_bindings.remove(&entity_id));
+                if let Some(lineage) = self.lineage_by_entity.remove(&entity_id) {
+                    lineage.released.set(true);
+                }
+                self.pinned_tree_members.remove(&entity_id);
                 for release_callback in self.release_listeners.remove(&entity_id) {
                     release_callback(entity.as_mut(), self);
                 }
+                // Release callbacks may still need the pinned window.
+                self.pinned_window_by_entity.remove(&entity_id);
             }
         }
     }
@@ -2620,7 +2702,186 @@ impl App {
         });
     }
 
-    /// Run `f` against the entity's *current* window — the most recently
+    /// Makes `window` the entity's home window until the window closes or the
+    /// entity is pinned elsewhere. Does nothing if the window is closed.
+    ///
+    /// Without a pin, an entity's current window is whichever window last read it
+    /// while drawing. A pinned entity keeps its window, so [`Context::subscribe_in`],
+    /// [`Context::observe_in`], [`Context::defer_in`] and [`WeakEntity::update_in`]
+    /// all run against it.
+    ///
+    /// Pinning also moves the registrations the entity made through its [`Context`]
+    /// to `window`: focus listeners, window observers, [`Context::observe_global_in`],
+    /// [`Context::observe_release_in`], [`Context::on_release_in`] and the context of
+    /// tasks started by [`Context::spawn_in`]. This lets a view move between windows
+    /// without being rebuilt. Each entity that registers something must be pinned;
+    /// entities it owns are not moved with it. Listeners registered directly on a
+    /// [`Window`] and window handles stored by the application stay where they are.
+    ///
+    /// Registrations move at the end of the current effect cycle. A registration
+    /// made afterwards with a different window stays in that window until the
+    /// entity is pinned again.
+    pub fn pin_entity(&mut self, entity_id: EntityId, window: AnyWindowHandle) {
+        if !self.windows.contains_key(window.window_id()) {
+            return;
+        }
+        self.pinned_window_by_entity.insert(entity_id, window);
+        self.defer(move |cx| cx.move_window_bindings(entity_id));
+    }
+
+    /// The window `entity_id` is pinned to, if any.
+    pub fn pinned_window(&self, entity_id: EntityId) -> Option<AnyWindowHandle> {
+        self.pinned_window_by_entity.get(&entity_id).copied()
+    }
+
+    /// Calls [`App::pin_entity`] for `root` and every entity it created, directly
+    /// or indirectly. Entities that any of them create later are pinned to the
+    /// window of their creator.
+    ///
+    /// An entity is created by whichever entity was being built or updated at the
+    /// time. Use [`App::detach_entity_tree`] for entities that are built this way
+    /// but belong elsewhere.
+    pub fn pin_entity_tree(&mut self, root: EntityId, window: AnyWindowHandle) {
+        let mut members = self
+            .lineage_by_entity
+            .iter()
+            .filter(|(_, lineage)| lineage.descends_from(root))
+            .map(|(entity_id, _)| *entity_id)
+            .collect::<Vec<_>>();
+        members.push(root);
+        for entity_id in members {
+            self.pinned_tree_members.insert(entity_id);
+            self.pin_entity(entity_id, window);
+        }
+    }
+
+    /// Makes `root` and its descendants independent of the entities that created
+    /// `root`, so that pinning those leaves it alone. If any of them were pinned
+    /// with such a tree, they move to `window` and are unpinned.
+    pub fn detach_entity_tree(&mut self, root: EntityId, window: AnyWindowHandle) {
+        if let Some(lineage) = self.lineage_by_entity.get(&root) {
+            lineage.creator.borrow_mut().take();
+        }
+        if self.pinned_tree_members.contains(&root) {
+            self.unpin_entity_tree(root, window);
+        }
+    }
+
+    /// Reverses [`App::pin_entity_tree`]: moves the registrations of `root` and
+    /// its descendants to `window`, then lets them follow whichever window draws
+    /// them again. Entities that are not part of a pinned tree are left alone.
+    pub fn unpin_entity_tree(&mut self, root: EntityId, window: AnyWindowHandle) {
+        let mut members = self
+            .lineage_by_entity
+            .iter()
+            .filter(|(_, lineage)| lineage.descends_from(root))
+            .map(|(entity_id, _)| *entity_id)
+            .collect::<Vec<_>>();
+        members.push(root);
+        for entity_id in members {
+            if self.pinned_tree_members.remove(&entity_id) {
+                self.pin_entity(entity_id, window);
+                self.defer(move |cx| {
+                    // Pinned again in the meantime.
+                    if cx.pinned_tree_members.contains(&entity_id) {
+                        return;
+                    }
+                    cx.pinned_window_by_entity.remove(&entity_id);
+                    if cx.windows.contains_key(window.window_id()) {
+                        cx.current_window_by_entity
+                            .insert(entity_id, window.window_id());
+                    }
+                });
+            }
+        }
+    }
+
+    /// Records the creator of a new entity and pins it if the creator's tree is
+    /// pinned.
+    fn adopt_entity(&mut self, entity_id: EntityId) {
+        let creator = self.current_entity;
+        let creator_lineage =
+            creator.and_then(|creator| self.lineage_by_entity.get(&creator).cloned());
+        if let Some(lineage) = &creator_lineage {
+            lineage.skip_released_creators();
+        }
+        self.lineage_by_entity.insert(
+            entity_id,
+            Rc::new(Lineage {
+                entity_id,
+                released: Cell::new(false),
+                creator: RefCell::new(creator_lineage),
+            }),
+        );
+        if let Some(creator) = creator
+            && self.pinned_tree_members.contains(&creator)
+            && let Some(window) = self.pinned_window(creator)
+        {
+            self.pinned_tree_members.insert(entity_id);
+            self.pin_entity(entity_id, window);
+        }
+    }
+
+    fn move_window_bindings(&mut self, entity_id: EntityId) {
+        let Some(target) = self.pinned_window_by_entity.get(&entity_id).copied() else {
+            return;
+        };
+        let bindings = self.window_bindings.clone();
+        target
+            .update(self, |_, window, _| {
+                bindings.retain(&entity_id, |binding| {
+                    binding.move_to(window);
+                    true
+                });
+            })
+            .log_err();
+    }
+
+    /// The window an entity's window-bound callback should run in, given the
+    /// window it was registered with.
+    pub(crate) fn home_window(
+        &self,
+        entity_id: EntityId,
+        registered: AnyWindowHandle,
+    ) -> AnyWindowHandle {
+        self.pinned_window_by_entity
+            .get(&entity_id)
+            .copied()
+            .unwrap_or(registered)
+    }
+
+    /// Registers a listener on `window` that [`App::pin_entity`] can later move.
+    /// `attach` adds the listener to a window and returns its subscription and
+    /// activation function.
+    pub(crate) fn bind_to_window(
+        &self,
+        entity_id: EntityId,
+        window: &mut Window,
+        mut attach: impl FnMut(&mut Window) -> (Subscription, Activate) + 'static,
+    ) -> (Subscription, Activate) {
+        let (subscription, activate) = attach(window);
+        if self.home_window(entity_id, window.handle) != window.handle {
+            // The entity is pinned elsewhere, so the listener belongs there.
+            window
+                .spawn(self, async move |cx| {
+                    cx.update(|_, cx| cx.move_window_bindings(entity_id))
+                        .log_err();
+                })
+                .detach();
+        }
+        let binding = self.window_bindings.insert(
+            entity_id,
+            WindowBinding {
+                window: window.handle.id,
+                _subscription: subscription,
+                attach: Box::new(attach),
+            },
+        );
+        (binding, activate)
+    }
+
+    /// Run `f` against the entity's *current* window — the window it is pinned to
+    /// by [`App::pin_entity`], otherwise the most recently
     /// rendered window that referenced the entity, or its creation window if
     /// it has yet to be rendered. Returns `None` if the entity has no
     /// current window, or if that window has been closed, or if it is
@@ -2631,7 +2892,11 @@ impl App {
         entity_id: EntityId,
         f: impl FnOnce(&mut Window, &mut App) -> R,
     ) -> Option<R> {
-        let window_id = *self.current_window_by_entity.get(&entity_id)?;
+        let window_id = self
+            .pinned_window_by_entity
+            .get(&entity_id)
+            .map(|window| window.id)
+            .or_else(|| self.current_window_by_entity.get(&entity_id).copied())?;
         self.update_window_id(window_id, |_, window, cx| f(window, cx))
             .ok()
     }
@@ -3456,6 +3721,8 @@ impl App {
                     cx.end_platform_drag(window_id);
                     cx.window_handles.remove(&window_id);
                     cx.windows.remove(window_id);
+                    cx.pinned_window_by_entity
+                        .retain(|_, window| window.id != window_id);
                     if let Some(tracked) = cx.tracked_entities.remove(&window_id) {
                         for entity_id in tracked {
                             if let Some(windows) =
@@ -3503,7 +3770,9 @@ impl App {
     ) {
         self.update(|cx| {
             let mut lease = cx.entities.lease_erased(handle, entity_type);
+            let previous_entity = cx.current_entity.replace(handle.entity_id);
             update(lease.entity.as_deref_mut().unwrap(), cx);
+            cx.current_entity = previous_entity;
             cx.entities.end_lease_erased(handle.entity_id, lease);
         });
     }
@@ -3527,7 +3796,10 @@ impl AppContext for App {
         self.update(|cx| {
             let slot = cx.entities.reserve();
             let handle = slot.clone();
+            cx.adopt_entity(handle.entity_id());
+            let previous_entity = cx.current_entity.replace(handle.entity_id());
             let entity = build_entity(&mut Context::new_context(cx, slot.downgrade()));
+            cx.current_entity = previous_entity;
 
             cx.push_effect(Effect::EntityCreated {
                 entity: handle.into_any(),
@@ -3550,7 +3822,11 @@ impl AppContext for App {
     ) -> Entity<T> {
         self.update(|cx| {
             let slot = reservation.0;
+            let entity_id = slot.entity_id;
+            cx.adopt_entity(entity_id);
+            let previous_entity = cx.current_entity.replace(entity_id);
             let entity = build_entity(&mut Context::new_context(cx, slot.downgrade()));
+            cx.current_entity = previous_entity;
             cx.entities.insert(slot, entity)
         })
     }
@@ -4236,5 +4512,380 @@ mod test {
 
     fn missing_glyph(grapheme: &'static str) -> MissingGlyph {
         MissingGlyph::new(grapheme.into(), FallbackFontClass::Proportional)
+    }
+
+    mod pinning {
+        use std::{cell::RefCell, rc::Rc};
+
+        use crate::{
+            AnyWindowHandle, AppContext, Context, Entity, EventEmitter, FocusHandle, Global,
+            InteractiveElement, IntoElement, ParentElement, Render, Subscription, TestAppContext,
+            Window, WindowHandle, WindowOptions, div,
+        };
+
+        struct Model;
+        struct Ping;
+        impl EventEmitter<Ping> for Model {}
+
+        struct Setting;
+        impl Global for Setting {}
+
+        type Log = Rc<RefCell<Vec<(&'static str, AnyWindowHandle)>>>;
+
+        struct View {
+            focus_handle: FocusHandle,
+            log: Log,
+            subscriptions: Vec<Subscription>,
+        }
+
+        impl View {
+            fn record(&mut self, name: &'static str, window: &Window) {
+                self.log.borrow_mut().push((name, window.window_handle()));
+            }
+
+            fn new(
+                model: &Entity<Model>,
+                observed: &Entity<Model>,
+                log: Log,
+                window: &mut Window,
+                cx: &mut Context<Self>,
+            ) -> Self {
+                let focus_handle = cx.focus_handle();
+                let subscriptions = vec![
+                    cx.subscribe_in(model, window, |this, _, _: &Ping, window, _| {
+                        this.record("subscribe_in", window)
+                    }),
+                    cx.observe_global_in::<Setting>(window, |this, window, _| {
+                        this.record("observe_global_in", window)
+                    }),
+                    cx.observe_release_in(observed, window, |this, _, window, _| {
+                        this.record("observe_release_in", window)
+                    }),
+                    cx.on_focus(&focus_handle, window, |this, window, _| {
+                        this.record("on_focus", window)
+                    }),
+                    cx.observe_window_activation(window, |this, window, _| {
+                        if window.is_window_active() {
+                            this.record("activation", window)
+                        }
+                    }),
+                ];
+                Self {
+                    focus_handle,
+                    log,
+                    subscriptions,
+                }
+            }
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().track_focus(&self.focus_handle)
+            }
+        }
+
+        struct Root(Option<Entity<View>>);
+
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().children(self.0.clone())
+            }
+        }
+
+        fn show(window: WindowHandle<Root>, view: Option<Entity<View>>, cx: &mut TestAppContext) {
+            window
+                .update(cx, |root, _, cx| {
+                    root.0 = view;
+                    cx.notify();
+                })
+                .unwrap();
+            cx.run_until_parked();
+        }
+
+        fn focus_and_activate(
+            window: WindowHandle<Root>,
+            view: &Entity<View>,
+            cx: &mut TestAppContext,
+        ) {
+            window
+                .update(cx, |_, window, cx| {
+                    window.blur(cx);
+                    window.activate_window();
+                })
+                .unwrap();
+            cx.run_until_parked();
+            window
+                .update(cx, |_, window, cx| {
+                    view.read(cx).focus_handle.clone().focus(window, cx)
+                })
+                .unwrap();
+            cx.run_until_parked();
+        }
+
+        #[gpui::test]
+        fn pinned_trees_follow_their_creator(cx: &mut TestAppContext) {
+            let first = cx.add_window(|_, _| Root(None));
+            let second = cx.add_window(|_, _| Root(None));
+            let root = cx.new(|_| Model);
+            let child = root.update(cx, |_, cx| cx.new(|_| Model));
+            let grandchild = child.update(cx, |_, cx| cx.new(|_| Model));
+            let other = cx.new(|_| Model);
+            drop(child);
+            cx.update(|cx| cx.pin_entity_tree(root.entity_id(), second.into()));
+            let later = grandchild.update(cx, |_, cx| cx.new(|_| Model));
+            let pinned = |entity: &Entity<Model>, cx: &mut TestAppContext| {
+                cx.update(|cx| cx.pinned_window(entity.entity_id()))
+            };
+            assert_eq!(pinned(&grandchild, cx), Some(second.into()));
+            assert_eq!(pinned(&later, cx), Some(second.into()));
+            assert_eq!(pinned(&other, cx), None);
+
+            cx.update(|cx| cx.detach_entity_tree(grandchild.entity_id(), first.into()));
+            assert_eq!(pinned(&grandchild, cx), None);
+            assert_eq!(pinned(&later, cx), None);
+            cx.update(|cx| cx.pin_entity_tree(root.entity_id(), second.into()));
+            assert_eq!(pinned(&grandchild, cx), None);
+        }
+
+        #[gpui::test]
+        fn unpinned_trees_follow_the_window_that_draws_them(cx: &mut TestAppContext) {
+            let first = cx.add_window(|_, _| Root(None));
+            let second = cx.add_window(|_, _| Root(None));
+            let root = cx.new(|_| Model);
+            let child = root.update(cx, |_, cx| cx.new(|_| Model));
+            cx.update(|cx| cx.pin_entity_tree(root.entity_id(), second.into()));
+            cx.update(|cx| cx.unpin_entity_tree(root.entity_id(), first.into()));
+            assert_eq!(cx.update(|cx| cx.pinned_window(child.entity_id())), None);
+
+            cx.update(|cx| {
+                cx.pin_entity_tree(root.entity_id(), second.into());
+                cx.unpin_entity_tree(root.entity_id(), first.into());
+                cx.pin_entity_tree(root.entity_id(), second.into());
+            });
+            assert_eq!(
+                cx.update(|cx| cx.pinned_window(child.entity_id())),
+                Some(second.into())
+            );
+        }
+
+        #[gpui::test]
+        fn released_creators_are_not_retained(cx: &mut TestAppContext) {
+            let mut latest = cx.new(|_| Model);
+            for _ in 0..10 {
+                latest = latest.update(cx, |_, cx| cx.new(|_| Model));
+                // Releases the previous entity.
+                cx.update(|_| {});
+            }
+            cx.update(|cx| {
+                let mut chain_length = 0;
+                let mut creator = cx.lineage_by_entity[&latest.entity_id()]
+                    .creator
+                    .borrow()
+                    .clone();
+                while let Some(lineage) = creator {
+                    chain_length += 1;
+                    creator = lineage.creator.borrow().clone();
+                }
+                assert!(chain_length <= 2, "{chain_length}");
+            });
+        }
+
+        #[gpui::test]
+        fn registrations_made_from_another_window_move_home(cx: &mut TestAppContext) {
+            let log = Log::default();
+            let model = cx.new(|_| Model);
+            let first = cx.add_window(|_, _| Root(None));
+            let second = cx.add_window(|_, _| Root(None));
+            let view = first
+                .update(cx, |_, window, cx| {
+                    cx.new(|cx| View::new(&model, &model, log.clone(), window, cx))
+                })
+                .unwrap();
+            cx.update(|cx| cx.pin_entity(view.entity_id(), second.into()));
+            first
+                .update(cx, |_, window, cx| {
+                    view.update(cx, |view, cx| {
+                        let subscription =
+                            cx.on_focus(&view.focus_handle, window, |this, window, _| {
+                                this.record("late_focus", window)
+                            });
+                        view.subscriptions.push(subscription);
+                    })
+                })
+                .unwrap();
+            show(second, Some(view.clone()), cx);
+            log.borrow_mut().clear();
+
+            focus_and_activate(second, &view, cx);
+            assert!(log.borrow().contains(&("late_focus", second.into())));
+        }
+
+        #[gpui::test]
+        fn owned_window_does_not_take_entities(cx: &mut TestAppContext) {
+            struct Reader(Entity<Model>);
+            impl Render for Reader {
+                fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                    self.0.read(cx);
+                    div()
+                }
+            }
+            let entity = cx.new(|_| Model);
+            let owner = cx.add_window(|_, _| Reader(entity.clone()));
+            cx.run_until_parked();
+            cx.update(|cx| {
+                let options = WindowOptions {
+                    owner: Some(owner.into()),
+                    ..Default::default()
+                };
+                let entity = entity.clone();
+                cx.open_window_sync(options, |_, cx| cx.new(|_| Reader(entity)))
+            })
+            .unwrap();
+            cx.run_until_parked();
+
+            let current_window = cx.update(|cx| {
+                cx.with_window(entity.entity_id(), |window, _| window.window_handle())
+            });
+            assert_eq!(current_window, Some(owner.into()));
+        }
+
+        #[gpui::test]
+        fn pinned_entity_keeps_its_window(cx: &mut TestAppContext) {
+            let entity = cx.new(|_| Model);
+            let first = cx.add_window(|_, _| Root(None));
+            let second = cx.add_window(|_, _| Root(None));
+            let current_window = |cx: &mut TestAppContext| {
+                cx.update(|cx| {
+                    cx.with_window(entity.entity_id(), |window, _| window.window_handle())
+                })
+            };
+
+            cx.update(|cx| cx.pin_entity(entity.entity_id(), first.into()));
+            struct Reader(Entity<Model>);
+            impl Render for Reader {
+                fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                    self.0.read(cx);
+                    div()
+                }
+            }
+            let reader = cx.add_window(|_, _| Reader(entity.clone()));
+            cx.run_until_parked();
+            assert_eq!(current_window(cx), Some(first.into()));
+
+            cx.update(|cx| cx.pin_entity(entity.entity_id(), second.into()));
+            assert_eq!(current_window(cx), Some(second.into()));
+
+            second
+                .update(cx, |_, window, _| window.remove_window())
+                .unwrap();
+            cx.run_until_parked();
+            assert_eq!(current_window(cx), Some(reader.into()));
+        }
+
+        #[gpui::test]
+        async fn pinning_moves_registrations(cx: &mut TestAppContext) {
+            let log = Log::default();
+            let model = cx.new(|_| Model);
+            let observed = cx.new(|_| Model);
+            cx.set_global(Setting);
+            let first = cx.add_window(|_, _| Root(None));
+            let second = cx.add_window(|_, _| Root(None));
+            let (sender, receiver) = futures::channel::oneshot::channel::<()>();
+            let view = first
+                .update(cx, |_, window, cx| {
+                    cx.new(|cx| {
+                        cx.spawn_in(window, async move |this, cx| {
+                            receiver.await.ok();
+                            let window = cx.window_handle();
+                            this.update(cx, |this: &mut View, _| {
+                                this.log.borrow_mut().push(("task_handle", window))
+                            })
+                            .unwrap();
+                            cx.update(|window, cx| {
+                                this.update(cx, |this, _| this.record("task_update", window))
+                            })
+                            .unwrap()
+                            .unwrap();
+                        })
+                        .detach();
+                        View::new(&model, &observed, log.clone(), window, cx)
+                    })
+                })
+                .unwrap();
+            show(first, Some(view.clone()), cx);
+
+            show(first, None, cx);
+            cx.update(|cx| cx.pin_entity(view.entity_id(), second.into()));
+            show(second, Some(view.clone()), cx);
+            log.borrow_mut().clear();
+
+            focus_and_activate(first, &view, cx);
+            assert_eq!(*log.borrow(), []);
+
+            focus_and_activate(second, &view, cx);
+            model.update(cx, |_, cx| cx.emit(Ping));
+            cx.update_global::<Setting, _>(|_, _| {});
+            sender.send(()).unwrap();
+            drop(observed);
+            cx.update(|_| {});
+            cx.run_until_parked();
+
+            let mut names = log
+                .borrow()
+                .iter()
+                .map(|(name, window)| {
+                    assert_eq!(*window, AnyWindowHandle::from(second), "{name}");
+                    *name
+                })
+                .collect::<Vec<_>>();
+            names.sort();
+            assert_eq!(
+                names,
+                [
+                    "activation",
+                    "observe_global_in",
+                    "observe_release_in",
+                    "on_focus",
+                    "subscribe_in",
+                    "task_handle",
+                    "task_update",
+                ]
+            );
+        }
+
+        #[gpui::test]
+        fn registrations_survive_closing_the_pinned_window(cx: &mut TestAppContext) {
+            let log = Log::default();
+            let model = cx.new(|_| Model);
+            let first = cx.add_window(|_, _| Root(None));
+            let second = cx
+                .update(|cx| {
+                    cx.open_window_sync(WindowOptions::default(), |window, cx| {
+                        let view = cx.new(|cx| View::new(&model, &model, log.clone(), window, cx));
+                        cx.pin_entity(view.entity_id(), window.window_handle());
+                        cx.new(|_| Root(Some(view)))
+                    })
+                })
+                .unwrap();
+            let view = second
+                .update(cx, |root, _, _| root.0.clone().unwrap())
+                .unwrap();
+
+            second
+                .update(cx, |_, window, _| window.remove_window())
+                .unwrap();
+            cx.run_until_parked();
+            cx.update(|cx| cx.pin_entity(view.entity_id(), first.into()));
+            show(first, Some(view.clone()), cx);
+            log.borrow_mut().clear();
+
+            focus_and_activate(first, &view, cx);
+            assert!(log.borrow().contains(&("on_focus", first.into())));
+
+            view.update(cx, |view, _| view.subscriptions.clear());
+            log.borrow_mut().clear();
+            focus_and_activate(first, &view, cx);
+            assert_eq!(*log.borrow(), []);
+        }
     }
 }

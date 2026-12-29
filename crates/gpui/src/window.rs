@@ -1425,11 +1425,15 @@ impl WindowGlyphCache {
     }
 }
 
+type UnhandledActionListener = Rc<dyn Fn(&dyn Action, &mut Window, &mut App)>;
+
 /// Holds the state for a specific window.
 pub struct Window {
     pub(crate) handle: AnyWindowHandle,
     pub(crate) invalidator: WindowInvalidator,
     pub(crate) removed: bool,
+    has_owner: bool,
+    unhandled_action_listener: Option<UnhandledActionListener>,
     pub(crate) platform_window: Box<dyn PlatformWindow>,
     pub(crate) display_id: Option<DisplayId>,
     pub(crate) display_observers: SingleSubscriberSet<AnyObserver>,
@@ -1863,6 +1867,7 @@ impl Window {
             focus,
             show,
             kind,
+            owner,
             is_movable,
             app_owns_titlebar_drag,
             inactive_frame_interval,
@@ -1915,6 +1920,7 @@ impl Window {
                 window_bounds,
                 titlebar,
                 kind,
+                owner,
                 is_movable,
                 app_owns_titlebar_drag,
                 is_resizable,
@@ -2655,6 +2661,8 @@ impl Window {
             handle,
             invalidator,
             removed: false,
+            has_owner: owner.is_some(),
+            unhandled_action_listener: None,
             platform_window,
             display_id,
             display_observers: SingleSubscriberSet::new(),
@@ -4213,7 +4221,7 @@ impl Window {
             self.dispatch_focus_events(previous_focus_path, previous_window_active, cx);
 
         debug_assert!(self.rendered_entity_stack.is_empty());
-        cx.record_frame_entity_accesses(self.handle, self.invalidator.clone());
+        cx.record_frame_entity_accesses(self.handle, self.invalidator.clone(), self.has_owner);
         self.reset_cursor_style(cx);
         self.refreshing = false;
         self.invalidator.set_phase(DrawPhase::None);
@@ -7721,6 +7729,15 @@ impl Window {
         move |window: &mut Window, cx: &mut App| {
             entity.update(cx, |entity, cx| f(entity, window, cx)).ok();
         }
+    }
+
+    /// Sets the handler for actions that nothing in this window handled, replacing
+    /// any previous one. Call [`App::stop_propagation`] to claim the action.
+    pub fn on_unhandled_action(
+        &mut self,
+        listener: impl Fn(&dyn Action, &mut Window, &mut App) + 'static,
+    ) {
+        self.unhandled_action_listener = Some(Rc::new(listener));
     }
 
     /// Register a callback that can interrupt the closing of the current window based the returned boolean.
