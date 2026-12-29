@@ -35,7 +35,6 @@ jobs:
       scripts: ${{ steps.classify.outputs.scripts }}
       platform: ${{ steps.classify.outputs.platform }}
       linux: ${{ steps.classify.outputs.linux }}
-      windows: ${{ steps.classify.outputs.windows }}
       web: ${{ steps.classify.outputs.web }}
       test_crates: ${{ steps.classify.outputs.test_crates }}
     steps:
@@ -69,8 +68,9 @@ jobs:
         with: { persist-credentials: false }
       - run: cargo fmt --all -- --check
       - run: ./script/check-todos
-      - uses: crate-ci/typos@2d0ce569feab1f8752f1dde43cc2f2aa53236e06
-        with: { config: ./.config/typos.toml }
+      - uses: taiki-e/install-action@a6b2e2dcd845ddd7f509ce4f3ed3d922b80cc5d9
+        with: { tool: typos-cli@1.40.0 }
+      - run: typos --config ./.config/typos.toml
 
   native:
     needs: changes
@@ -92,14 +92,13 @@ jobs:
     uses: ./.github/workflows/platform.yml
     with:
       linux: ${{ needs.changes.outputs.linux == 'true' }}
-      windows: ${{ needs.changes.outputs.windows == 'true' }}
       web: ${{ needs.changes.outputs.web == 'true' }}
     secrets:
       R2_ACCOUNT_ID: ${{ vars.ENABLE_R2_SCCACHE == 'true' && secrets.R2_ACCOUNT_ID || '' }}
       R2_ACCESS_KEY_ID: ${{ vars.ENABLE_R2_SCCACHE == 'true' && secrets.R2_ACCESS_KEY_ID || '' }}
       R2_SECRET_ACCESS_KEY: ${{ vars.ENABLE_R2_SCCACHE == 'true' && secrets.R2_SECRET_ACCESS_KEY || '' }}
 
-  miri_scheduler:
+  miri:
     needs: changes
     if: needs.changes.outputs.miri == 'true'
     runs-on: ubuntu-22.04
@@ -107,9 +106,18 @@ jobs:
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
         with: { persist-credentials: false }
-      - run: rustup toolchain install nightly-2026-09-09 --profile minimal --component miri --component rust-src
-      - run: cargo +nightly-2026-09-09 miri clean
-      - run: cargo +nightly-2026-09-09 miri test --locked -p gpui_scheduler
+      - uses: ./.github/actions/linux-deps
+      - run: rustup toolchain install nightly-2026-10-31 --profile minimal --component miri --component rust-src
+      - run: cargo +nightly-2026-10-31 miri clean
+      - run: cargo +nightly-2026-10-31 miri test --locked -p gpui_scheduler
+      - env:
+          MIRIFLAGS: -Zmiri-permissive-provenance
+        run: >-
+          cargo +nightly-2026-10-31 miri test --locked -p gpui --lib --no-default-features --
+          arena::tests::
+          app::test::
+          window::tests::nested_window_draw_defers_arena_clear
+          window::tests::escaped_element_is_invalidated_when_draw_
 
   dependencies_and_licenses:
     needs: changes
@@ -171,7 +179,7 @@ jobs:
         working-directory: ${{ runner.temp }}
         run: |
           archive=actionlint_1.7.11_linux_amd64.tar.gz
-          curl --fail --silent --show-error --location --retry 3 \
+          curl --fail --silent --show-error --location --retry 3 --retry-all-errors \
             "https://github.com/rhysd/actionlint/releases/download/v1.7.11/$archive" -o "$archive"
           echo "900919a84f2229bac68ca9cd4103ea297abc35e9689ebb842c6e34a3d1b01b0a  $archive" | sha256sum --check
           mkdir -p actionlint-bin
@@ -188,7 +196,7 @@ jobs:
 
   tests_pass:
     if: always()
-    needs: [changes, style, native, platform, miri_scheduler, dependencies_and_licenses, api_docs, check_scripts]
+    needs: [changes, style, native, platform, miri, dependencies_and_licenses, api_docs, check_scripts]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -207,7 +215,7 @@ jobs:
             and ran("native"; "native")
             and ran("api_docs"; "native_linux")
             and ran("platform"; "platform")
-            and ran("miri_scheduler"; "miri")
+            and ran("miri"; "miri")
             and ran("dependencies_and_licenses"; "deps")
             and ran("check_scripts"; "scripts")
           ' <<< "$RESULTS" > /dev/null

@@ -1,12 +1,11 @@
 use std::rc::Rc;
 
-use anyhow::Context as _;
 use gpui_util::ResultExt;
 use windows::{
     Win32::{
         Foundation::*,
         Graphics::Gdi::*,
-        System::SystemServices::*,
+        System::{Ole::RevokeDragDrop, SystemServices::*},
         UI::{
             Controls::*,
             HiDpi::*,
@@ -25,9 +24,10 @@ use crate::keyboard::{current_capslock, current_modifiers, parse_normal_key};
 use crate::messages::WM_GPUI_GPU_DEVICE_LOST;
 use crate::messages::{
     WM_GPUI_FORCE_UPDATE_WINDOW, WM_GPUI_KEYBOARD_LAYOUT_CHANGED, WM_GPUI_PRESENTABILITY_CHANGED,
-    WM_GPUI_SHOW_WINDOW_MENU, WM_GPUI_START_EXTERNAL_DRAG,
+    WM_GPUI_SHOW_WINDOW_MENU, WM_GPUI_START_EXTERNAL_DRAG, WM_GPUI_START_WINDOW_DRAG,
 };
-use crate::util::{HiLoWord, configure_dwm_dark_mode, logical_point, system_appearance};
+use crate::system_settings::WheelScrollAmount;
+use crate::util::{HiLoWord, logical_point};
 use crate::window::{
     CaptionButton, CaptionButtonPress, WindowsWindowInner, WindowsWindowState,
     is_window_presentable, start_file_drag,
@@ -36,6 +36,42 @@ use gpui::*;
 
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
 
+pub(super) fn wheel_scroll_delta(
+    shift: bool,
+    wheel_notches: f32,
+    wheel_scroll_amount: WheelScrollAmount,
+) -> ScrollDelta {
+    let along_axis = |distance| {
+        if shift {
+            point(distance, 0.0)
+        } else {
+            point(0.0, distance)
+        }
+    };
+    match wheel_scroll_amount {
+        WheelScrollAmount::Page => ScrollDelta::Pages(along_axis(wheel_notches)),
+        WheelScrollAmount::Units(units) => {
+            ScrollDelta::Lines(along_axis(wheel_notches * units as f32))
+        }
+    }
+}
+
+fn should_suppress_syschar(wparam: WPARAM, is_iconic: bool) -> bool {
+    let ch = wparam.0;
+    if ch == VK_SPACE.0 as usize {
+        return false;
+    }
+    if ch == VK_RETURN.0 as usize && is_iconic {
+        return false;
+    }
+    true
+}
+
+fn should_suppress_syscommand(wparam: WPARAM, lparam: LPARAM) -> bool {
+    let cmd = (wparam.0 & 0xFFF0) as u32;
+    cmd == SC_KEYMENU && lparam.0 != VK_SPACE.0 as isize
+}
+
 impl WindowsWindowInner {
     pub(super) fn handle_msg(
         self: &Rc<Self>,
@@ -43,8 +79,8 @@ impl WindowsWindowInner {
         msg: u32,
         wparam: WPARAM,
         lparam: LPARAM,
-    ) -> LRESULT {
-        let handled = match msg {
+    ) -> Option<isize> {
+        match msg {
             // `DefWindowProc` answers `MA_NOACTIVATE` for a left click on `HTCAPTION`.
             // The activation is only triggered when `DefWindowProc` handles the following `WM_NCLBUTTONDOWN`.
             // The GPUI event is dispatched in between, so a click handler runs while `active_window` is still
@@ -116,6 +152,8 @@ impl WindowsWindowInner {
             WM_SYSKEYUP => self.handle_syskeyup_msg(wparam, lparam),
             WM_KEYUP => self.handle_keyup_msg(wparam, lparam),
             WM_CHAR => self.handle_char_msg(wparam),
+            WM_SYSCHAR => self.handle_syschar_msg(handle, wparam),
+            WM_SYSCOMMAND => should_suppress_syscommand(wparam, lparam).then_some(0),
             WM_PASTE => self.handle_paste_msg(),
             WM_IME_STARTCOMPOSITION => self.handle_ime_position(handle),
             WM_IME_COMPOSITION => self.handle_ime_composition(handle, lparam),
@@ -128,15 +166,11 @@ impl WindowsWindowInner {
             WM_GPUI_PRESENTABILITY_CHANGED => self.handle_presentability_changed(wparam),
             WM_GPUI_FORCE_UPDATE_WINDOW
             | WM_GPUI_SHOW_WINDOW_MENU
+            | WM_GPUI_START_WINDOW_DRAG
             | WM_GPUI_START_EXTERNAL_DRAG => self.handle_gpui_events(handle, msg, wparam, lparam),
             #[cfg(feature = "d3d11")]
             WM_GPUI_GPU_DEVICE_LOST => self.handle_gpui_events(handle, msg, wparam, lparam),
             _ => None,
-        };
-        if let Some(n) = handled {
-            LRESULT(n)
-        } else {
-            unsafe { DefWindowProcW(handle, msg, wparam, lparam) }
         }
     }
 
@@ -268,14 +302,16 @@ impl WindowsWindowInner {
 
     fn handle_destroy_msg(&self) -> Option<isize> {
         self.destroyed.set(true);
-        // Windows also destroys owned windows when their owner is destroyed.
         self.unregister();
+        // SAFETY: WM_DESTROY runs while the HWND is still valid, including when
+        // Windows destroys owned windows without going through WindowsWindow::drop.
+        unsafe { RevokeDragDrop(self.hwnd) }.log_err();
         let callback = { self.state.callbacks.close.take() };
-        // Re-enable parent window if this was a modal dialog
-        if let Some(parent_hwnd) = self.parent_hwnd {
+        if let Some(owner) = self.modal_owner {
+            // SAFETY: The dialog is being destroyed before its native owner.
             unsafe {
-                let _ = EnableWindow(parent_hwnd, true);
-                let _ = SetForegroundWindow(parent_hwnd);
+                let _ = EnableWindow(owner, true);
+                let _ = SetForegroundWindow(owner);
             }
         }
 
@@ -346,6 +382,11 @@ impl WindowsWindowInner {
         if let Some(platform) = self.resources.platform.upgrade() {
             platform.restore_cursor_visibility();
         }
+        // Closing a window hides its HWND, which can report that the mouse left
+        // before the queued destruction runs. GPUI has already removed the window.
+        if !self.is_registered() {
+            return Some(0);
+        }
         if let Some(mut callback) = self.state.callbacks.hovered_status_change.take() {
             callback(false);
             self.state
@@ -366,10 +407,17 @@ impl WindowsWindowInner {
     }
 
     fn handle_syskeyup_msg(&self, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
-        let input = handle_key_event(wparam, lparam, &self.state, |keystroke, _| {
+        let virtual_key = VIRTUAL_KEY(wparam.loword());
+        let suppress_system_menu = matches!(virtual_key, VK_MENU | VK_LMENU | VK_RMENU | VK_F10);
+
+        let Some(input) = handle_key_event(wparam, lparam, &self.state, |keystroke, _| {
             PlatformInput::KeyUp(KeyUpEvent { keystroke })
-        })?;
-        let mut func = self.state.callbacks.input.take()?;
+        }) else {
+            return suppress_system_menu.then_some(0);
+        };
+        let Some(mut func) = self.state.callbacks.input.take() else {
+            return suppress_system_menu.then_some(0);
+        };
 
         func(input);
         self.state.callbacks.input.set(Some(func));
@@ -431,6 +479,13 @@ impl WindowsWindowInner {
         });
 
         Some(0)
+    }
+
+    fn handle_syschar_msg(&self, handle: HWND, wparam: WPARAM) -> Option<isize> {
+        // SAFETY: `handle` is this window, live while its own message is dispatched; `IsIconic`
+        // only reads its state.
+        let is_iconic = unsafe { IsIconic(handle).as_bool() };
+        should_suppress_syschar(wparam, is_iconic).then_some(0)
     }
 
     fn handle_paste_msg(self: &Rc<Self>) -> Option<isize> {
@@ -629,9 +684,8 @@ impl WindowsWindowInner {
                 .wheel_scroll_lines
                 .get(),
         };
-
-        let wheel_distance =
-            (wparam.signed_hiword() as f32 / WHEEL_DELTA as f32) * wheel_scroll_amount as f32;
+        let wheel_notches = wparam.signed_hiword() as f32 / WHEEL_DELTA as f32;
+        let delta = wheel_scroll_delta(modifiers.shift, wheel_notches, wheel_scroll_amount);
         let mut cursor_point = POINT {
             x: lparam.signed_loword().into(),
             y: lparam.signed_hiword().into(),
@@ -639,16 +693,7 @@ impl WindowsWindowInner {
         unsafe { ScreenToClient(handle, &mut cursor_point).ok().log_err() };
         let input = PlatformInput::Scroll(ScrollEvent {
             position: logical_point(cursor_point.x as f32, cursor_point.y as f32, scale_factor),
-            delta: ScrollDelta::Lines(match modifiers.shift {
-                true => Point {
-                    x: wheel_distance,
-                    y: 0.0,
-                },
-                false => Point {
-                    y: wheel_distance,
-                    x: 0.0,
-                },
-            }),
+            delta,
             modifiers,
             touch_phase: TouchPhase::Moved,
             source: ScrollSource::Pointer,
@@ -675,8 +720,8 @@ impl WindowsWindowInner {
             .wheel_scroll_chars
             .get();
 
-        let wheel_distance =
-            (-wparam.signed_hiword() as f32 / WHEEL_DELTA as f32) * wheel_scroll_chars as f32;
+        let wheel_notches = -wparam.signed_hiword() as f32 / WHEEL_DELTA as f32;
+        let delta = wheel_scroll_delta(true, wheel_notches, wheel_scroll_chars);
         let mut cursor_point = POINT {
             x: lparam.signed_loword().into(),
             y: lparam.signed_hiword().into(),
@@ -684,10 +729,7 @@ impl WindowsWindowInner {
         unsafe { ScreenToClient(handle, &mut cursor_point).ok().log_err() };
         let event = PlatformInput::Scroll(ScrollEvent {
             position: logical_point(cursor_point.x as f32, cursor_point.y as f32, scale_factor),
-            delta: ScrollDelta::Lines(Point {
-                x: wheel_distance,
-                y: 0.0,
-            }),
+            delta,
             modifiers: current_modifiers(),
             touch_phase: TouchPhase::Moved,
             source: ScrollSource::Pointer,
@@ -887,8 +929,13 @@ impl WindowsWindowInner {
         self.resources
             .executor
             .spawn(async move {
+                if !this.is_registered() {
+                    return;
+                }
                 this.state.a11y.update_window_focus(activated);
-                if let Some(mut func) = this.state.callbacks.active_status_change.take() {
+                if this.is_registered()
+                    && let Some(mut func) = this.state.callbacks.active_status_change.take()
+                {
                     func(activated);
                     this.state.callbacks.active_status_change.set(Some(func));
                 }
@@ -1034,13 +1081,29 @@ impl WindowsWindowInner {
         if self.state.is_fullscreen() {
             return None;
         }
+        // Closing a window unregisters it before its queued HWND destruction runs.
+        // Calling the GPUI hit-test callback after that logs "window not found".
+        if !self.is_registered() {
+            return None;
+        }
 
         let callback = &self.state.callbacks.hit_test_window_control;
-        let area = callback.take().and_then(|mut hit_test| {
-            let area = hit_test();
-            callback.set(Some(hit_test));
-            area
-        });
+        let mut client = screen;
+        // SAFETY: The message targets this HWND and client is writable. Keep the
+        // screen point for the native resize border check below.
+        let area = unsafe { ScreenToClient(handle, &mut client) }
+            .ok()
+            .log_err()
+            .and_then(|()| {
+                let mut hit_test = callback.take()?;
+                let area = hit_test(logical_point(
+                    client.x as f32,
+                    client.y as f32,
+                    self.state.scale_factor.get(),
+                ));
+                callback.set(Some(hit_test));
+                area
+            });
         let drag_area = match area {
             Some(WindowControlArea::Close) => Some(HTCLOSE as isize),
             Some(WindowControlArea::Max) if self.is_resizable => Some(HTMAXBUTTON as isize),
@@ -1175,13 +1238,7 @@ impl WindowsWindowInner {
                 unsafe { ShowWindowAsync(handle, SW_MINIMIZE).ok().log_err() };
             }
             CaptionButton::Maximize if self.is_resizable => {
-                let command = if self.state.is_maximized() {
-                    SW_NORMAL
-                } else {
-                    SW_MAXIMIZE
-                };
-                // SAFETY: The receiving window is still live and the command takes no pointers.
-                unsafe { ShowWindowAsync(handle, command).ok().log_err() };
+                self.toggle_maximize();
             }
             CaptionButton::Close => {
                 // SAFETY: WM_CLOSE carries no borrowed data to the receiving window.
@@ -1360,13 +1417,13 @@ impl WindowsWindowInner {
 
             self.system_settings().update(wparam.0);
         } else {
-            self.handle_system_theme_changed(handle, lparam)?;
+            self.handle_system_theme_changed(lparam)?;
         };
 
         Some(0)
     }
 
-    fn handle_system_theme_changed(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
+    fn handle_system_theme_changed(&self, lparam: LPARAM) -> Option<isize> {
         // lParam is a pointer to a string that indicates the area containing the system parameter
         // that was changed.
         let parameter = PCWSTR::from_raw(lparam.0 as _);
@@ -1375,22 +1432,7 @@ impl WindowsWindowInner {
         {
             log::info!("System settings changed: {}", parameter_string);
             if parameter_string.as_str() == "ImmersiveColorSet" {
-                let new_appearance = system_appearance()
-                    .context("unable to get system appearance when handling ImmersiveColorSet")
-                    .log_err()?;
-
-                if new_appearance != self.state.appearance.get() {
-                    self.state.appearance.set(new_appearance);
-                    configure_dwm_dark_mode(
-                        handle,
-                        new_appearance,
-                        self.resources.windows_build_number,
-                    );
-                    if let Some(mut callback) = self.state.callbacks.appearance_changed.take() {
-                        callback();
-                        self.state.callbacks.appearance_changed.set(Some(callback));
-                    }
-                }
+                self.apply_appearance(self.resources.platform.upgrade()?.window_appearance());
             }
         }
         Some(0)
@@ -1472,11 +1514,35 @@ impl WindowsWindowInner {
             #[cfg(feature = "d3d11")]
             WM_GPUI_GPU_DEVICE_LOST => self.handle_device_lost(lparam),
             WM_GPUI_START_EXTERNAL_DRAG => self.handle_start_external_drag(handle),
+            WM_GPUI_START_WINDOW_DRAG => {
+                self.start_window_drag(handle, lparam.0 as u32);
+                Some(0)
+            }
             WM_GPUI_SHOW_WINDOW_MENU => {
                 self.show_system_menu(handle, lparam);
                 Some(0)
             }
             _ => unreachable!(),
+        }
+    }
+
+    fn start_window_drag(&self, handle: HWND, hit: u32) {
+        if self.state.is_fullscreen() || !is_window_presentable(handle) {
+            return;
+        }
+        // SAFETY: The HWND belongs to the receiving UI thread. Give the
+        // native frame the press without redispatching it through GPUI.
+        unsafe {
+            if GetKeyState(VK_LBUTTON.0.into()) >= 0 {
+                return;
+            }
+            let position = LPARAM(GetMessagePos() as isize);
+            if GetCapture() == handle {
+                ReleaseCapture().log_err();
+            }
+            if !self.destroyed.get() {
+                DefWindowProcW(handle, WM_NCLBUTTONDOWN, WPARAM(hit as usize), position);
+            }
         }
     }
 
@@ -1591,15 +1657,20 @@ impl WindowsWindowInner {
             }
             // Validate the region so a nested message pump doesn't keep
             // re-dispatching WM_PAINT for the still-invalid region in a busy
-            // loop until the in-progress draw unwinds. A presentable window is
-            // re-invalidated on each vsync (see `begin_vsync_thread`), so the
+            // loop until the in-progress draw unwinds. The vsync worker
+            // invalidates the window again for the requested frame, so the
             // deferred frame still gets drawn, at most one vsync late. A window
-            // that stops being presentable is not drawn again until it is
-            // shown, at which point the next vsync invalidates it.
+            // that stops being presentable keeps the request until it is shown.
             unsafe { ValidateRect(Some(handle), None).ok().log_err() };
+            self.request_vsync_frame();
             return Some(0);
         };
         let mut request_frame = self.state.callbacks.request_frame.take()?;
+        // Validate before the frame. If the vsync worker invalidates the window
+        // during the frame, for a frame requested meanwhile, that invalidation
+        // must survive to deliver another WM_PAINT.
+        // SAFETY: `handle` is this live window, which is handling a message.
+        unsafe { ValidateRect(Some(handle), None).ok().log_err() };
 
         self.state.direct_manipulation.update();
 
@@ -1611,6 +1682,11 @@ impl WindowsWindowInner {
                 }
                 self.state.callbacks.input.set(Some(func));
             }
+        }
+        // Direct Manipulation advances a touchpad gesture only when `update`
+        // runs, so keep requesting frames while a gesture or its inertia runs.
+        if self.state.direct_manipulation.needs_updates() {
+            self.request_vsync_frame();
         }
 
         let force_render = force_render || self.state.force_render_pending.take();
@@ -1624,6 +1700,7 @@ impl WindowsWindowInner {
             |(at, source)| (Some(at), source),
         );
         request_frame(RequestFrameOptions {
+            bypass_inactive_throttling: false,
             require_presentation: false,
             force_render,
             signal_at,
@@ -1632,7 +1709,6 @@ impl WindowsWindowInner {
 
         self.state.callbacks.request_frame.set(Some(request_frame));
         self.update_ime_enabled(handle);
-        unsafe { ValidateRect(Some(handle), None).ok().log_err() };
 
         Some(0)
     }
@@ -1805,25 +1881,39 @@ where
 }
 
 fn parse_ime_composition_string(ctx: HIMC, comp_type: IME_COMPOSITION_STRING) -> Option<Vec<u16>> {
-    unsafe {
-        let string_len = ImmGetCompositionStringW(ctx, comp_type, None, 0);
-        if string_len >= 0 {
-            let mut buffer = vec![0u8; string_len as usize + 2];
-            ImmGetCompositionStringW(
-                ctx,
-                comp_type,
-                Some(buffer.as_mut_ptr() as _),
-                string_len as _,
-            );
-            let wstring = std::slice::from_raw_parts::<u16>(
-                buffer.as_mut_ptr().cast::<u16>(),
-                string_len as usize / 2,
-            );
-            Some(wstring.to_vec())
-        } else {
-            None
-        }
+    let bytes = read_ime_composition(ctx, comp_type)?;
+    Some(utf16_from_bytes(&bytes))
+}
+
+fn read_ime_composition(ctx: HIMC, comp_type: IME_COMPOSITION_STRING) -> Option<Vec<u8>> {
+    read_sized(|buffer| {
+        let (ptr, len) = match buffer {
+            Some(buffer) => (Some(buffer.as_mut_ptr().cast()), buffer.len() as u32),
+            None => (None, 0),
+        };
+        // SAFETY: `ptr` is either null with a length of 0, or points to `len` writable bytes
+        // that outlive the call.
+        unsafe { ImmGetCompositionStringW(ctx, comp_type, ptr, len) }
+    })
+}
+
+/// Asks `read` for a size in bytes, then calls it again with a buffer of that size.
+///
+/// `read` returns what `ImmGetCompositionStringW` does: a number of bytes, or a negative
+/// `IMM_ERROR_*` code, for which this returns `None`.
+fn read_sized(mut read: impl FnMut(Option<&mut [u8]>) -> i32) -> Option<Vec<u8>> {
+    let size = usize::try_from(read(None)).ok()?;
+    let mut bytes = vec![0; size];
+    if size > 0 {
+        let written = usize::try_from(read(Some(&mut bytes))).ok()?;
+        bytes.truncate(written);
     }
+    Some(bytes)
+}
+
+fn utf16_from_bytes(bytes: &[u8]) -> Vec<u16> {
+    let (units, _) = bytes.as_chunks();
+    units.iter().copied().map(u16::from_ne_bytes).collect()
 }
 
 #[inline]
@@ -1832,23 +1922,9 @@ fn retrieve_composition_cursor_position(ctx: HIMC) -> usize {
 }
 
 fn should_use_ime_cursor_position(ctx: HIMC, cursor_pos: usize) -> bool {
-    let attrs_size = unsafe { ImmGetCompositionStringW(ctx, GCS_COMPATTR, None, 0) } as usize;
-    if attrs_size == 0 {
+    let Some(attrs) = read_ime_composition(ctx, GCS_COMPATTR) else {
         return false;
-    }
-
-    let mut attrs = vec![0u8; attrs_size];
-    let result = unsafe {
-        ImmGetCompositionStringW(
-            ctx,
-            GCS_COMPATTR,
-            Some(attrs.as_mut_ptr() as *mut _),
-            attrs_size as u32,
-        )
     };
-    if result <= 0 {
-        return false;
-    }
 
     // Keep the cursor adjacent to the inserted text by only using the suggested position
     // if it's adjacent to unconverted text.
@@ -1893,10 +1969,13 @@ pub(super) fn notify_frame_changed(handle: HWND) {
 
 #[cfg(test)]
 mod tests {
-    use super::hidden_titlebar_getobject_result;
+    use super::{hidden_titlebar_getobject_result, read_sized, utf16_from_bytes};
     use windows::Win32::{
         Foundation::{E_NOINTERFACE, LPARAM},
-        UI::WindowsAndMessaging::{OBJID_CLIENT, OBJID_TITLEBAR},
+        UI::{
+            Input::Ime::{IMM_ERROR_GENERAL, IMM_ERROR_NODATA},
+            WindowsAndMessaging::{OBJID_CLIENT, OBJID_TITLEBAR},
+        },
     };
 
     #[test]
@@ -1923,5 +2002,39 @@ mod tests {
         let uia_root_objid = LPARAM(-25);
         assert_eq!(hidden_titlebar_getobject_result(true, client_objid), None);
         assert_eq!(hidden_titlebar_getobject_result(true, uia_root_objid), None);
+    }
+
+    #[test]
+    fn test_ime_composition_errors_are_not_sizes() {
+        for error in [IMM_ERROR_NODATA, IMM_ERROR_GENERAL] {
+            assert_eq!(read_sized(|_| error), None);
+            assert_eq!(
+                read_sized(|buffer| if buffer.is_some() { error } else { 4 }),
+                None
+            );
+        }
+
+        // An empty composition is still reported, so that it clears the marked text.
+        assert_eq!(read_sized(|_| 0), Some(Vec::new()));
+    }
+
+    #[test]
+    fn test_ime_composition_keeps_only_the_bytes_written() {
+        let read = read_sized(|buffer| {
+            let Some(buffer) = buffer else {
+                return 6;
+            };
+            buffer[..2].copy_from_slice(&[1, 2]);
+            2
+        });
+        assert_eq!(read, Some(vec![1, 2]));
+    }
+
+    #[test]
+    fn test_ime_composition_text_decodes_from_unaligned_bytes() {
+        let mut bytes = vec![0xff];
+        bytes.extend("にほ".encode_utf16().flat_map(u16::to_ne_bytes));
+        let text = utf16_from_bytes(&bytes[1..]);
+        assert_eq!(String::from_utf16(&text).unwrap(), "にほ");
     }
 }

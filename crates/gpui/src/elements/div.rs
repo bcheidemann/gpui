@@ -18,7 +18,9 @@
 use crate::{
     AnyElement, App, Bounds, Display, Element, ElementId, GlobalElementId, Hitbox,
     ImageCacheProvider, InspectorElementId, InteractiveElement, Interactivity, LayoutId,
-    ParentElement, Pixels, Point, StyleRefinement, Styled, Window, point,
+    ParentElement, Pixels, Point, StyleRefinement, Styled, Window,
+    element::{ElementBox, element_box},
+    point,
 };
 use smallvec::SmallVec;
 
@@ -30,14 +32,8 @@ type StackSafe<T> = T;
 /// Construct a new [`Div`] element
 #[track_caller]
 pub fn div() -> Div {
-    #[allow(unused_mut)]
-    let mut interactivity = InteractivityBox::new();
-    #[cfg(any(feature = "inspector", debug_assertions))]
-    {
-        interactivity.source_location = Some(core::panic::Location::caller());
-    }
     Div {
-        interactivity,
+        interactivity: Interactivity::boxed(),
         children: SmallVec::default(),
         prepaint_listener: None,
         image_cache: None,
@@ -45,59 +41,18 @@ pub fn div() -> Div {
     }
 }
 
-/// Where a [`Div`]'s [`Interactivity`] lives. Divs built while a frame is drawn, which is
-/// nearly all of them, use the element arena so they don't each cost a heap allocation;
-/// the arena outlives every element built during the frame.
-enum InteractivityBox {
-    Arena(crate::arena::ArenaBox<Interactivity>),
-    Heap(Box<Interactivity>),
-}
-
-impl InteractivityBox {
-    /// Builds the `Interactivity` in place, since moving one in would copy over a kilobyte.
-    #[inline]
-    fn new() -> Self {
-        if crate::window::draw_in_progress() {
-            Self::Arena(crate::window::with_element_arena(|arena| {
-                arena.alloc(Interactivity::default)
-            }))
-        } else {
-            Self::Heap(Box::default())
-        }
-    }
-}
-
-impl std::ops::Deref for InteractivityBox {
-    type Target = Interactivity;
-
-    #[inline]
-    fn deref(&self) -> &Interactivity {
-        match self {
-            Self::Arena(interactivity) => interactivity,
-            Self::Heap(interactivity) => interactivity,
-        }
-    }
-}
-
-impl std::ops::DerefMut for InteractivityBox {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut Interactivity {
-        match self {
-            Self::Arena(interactivity) => interactivity,
-            Self::Heap(interactivity) => interactivity,
-        }
-    }
-}
+type PrepaintListener = dyn Fn(Vec<Bounds<Pixels>>, &mut Window, &mut App);
+type PrepaintOrder = dyn Fn(&mut Window, &mut App) -> SmallVec<[usize; 8]>;
 
 /// A [`Div`] element, the all-in-one element for building complex UIs in GPUI
 pub struct Div {
     // Kept out of line because builder methods move the `Div` by value on every call,
     // and `Interactivity` is over a kilobyte.
-    interactivity: InteractivityBox,
+    interactivity: ElementBox<Interactivity>,
     children: SmallVec<[StackSafe<AnyElement>; 2]>,
-    prepaint_listener: Option<Box<dyn Fn(Vec<Bounds<Pixels>>, &mut Window, &mut App) + 'static>>,
-    image_cache: Option<Box<dyn ImageCacheProvider>>,
-    prepaint_order_fn: Option<Box<dyn Fn(&mut Window, &mut App) -> SmallVec<[usize; 8]>>>,
+    prepaint_listener: Option<ElementBox<PrepaintListener>>,
+    image_cache: Option<ElementBox<dyn ImageCacheProvider>>,
+    prepaint_order_fn: Option<ElementBox<PrepaintOrder>>,
 }
 
 impl Div {
@@ -107,13 +62,13 @@ impl Div {
         mut self,
         listener: impl Fn(Vec<Bounds<Pixels>>, &mut Window, &mut App) + 'static,
     ) -> Self {
-        self.prepaint_listener = Some(Box::new(listener));
+        self.prepaint_listener = Some(element_box!(listener, PrepaintListener));
         self
     }
 
     /// Add an image cache at the location of this div in the element tree.
     pub fn image_cache(mut self, cache: impl ImageCacheProvider) -> Self {
-        self.image_cache = Some(Box::new(cache));
+        self.image_cache = Some(element_box!(cache, dyn ImageCacheProvider));
         self
     }
 
@@ -129,7 +84,7 @@ impl Div {
         mut self,
         order_fn: impl Fn(&mut Window, &mut App) -> SmallVec<[usize; 8]> + 'static,
     ) -> Self {
-        self.prepaint_order_fn = Some(Box::new(order_fn));
+        self.prepaint_order_fn = Some(element_box!(order_fn, PrepaintOrder));
         self
     }
 }
@@ -266,7 +221,8 @@ impl Element for Div {
             if let Some(handle) = &self.interactivity.tracked_scroll_handle {
                 handle.set_children(Vec::new());
             }
-            bounds.size
+            // Scroll clamping adds the container's padding to the child extent.
+            Default::default()
         } else if let Some(scroll_handle) = self.interactivity.tracked_scroll_handle.as_ref() {
             let mut children = Vec::with_capacity(request_layout.child_layout_ids.len());
             for child_layout_id in &request_layout.child_layout_ids {
@@ -274,6 +230,10 @@ impl Element for Div {
                 child_min = child_min.min(&child_bounds.origin);
                 child_max = child_max.max(&child_bounds.bottom_right());
                 children.push(child_bounds);
+
+                if has_prepaint_listener {
+                    children_bounds.push(child_bounds);
+                }
             }
             scroll_handle.set_children(children);
             (child_max - child_min).into()
@@ -365,5 +325,60 @@ impl Element for Div {
                 },
             )
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Context, IntoElement, Render, ScrollHandle, StatefulInteractiveElement as _,
+        TestAppContext, px, size,
+    };
+    use std::{cell::RefCell, rc::Rc};
+
+    struct ScrollContainer {
+        scroll_handle: Option<ScrollHandle>,
+        reported: Rc<RefCell<Vec<Bounds<Pixels>>>>,
+    }
+
+    impl Render for ScrollContainer {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let reported = self.reported.clone();
+            let container = div()
+                .on_children_prepainted(move |bounds, _, _| *reported.borrow_mut() = bounds)
+                .id("container")
+                .w(px(100.))
+                .h(px(30.))
+                .overflow_y_scroll()
+                .children((0..3).map(|_| div().w(px(10.)).h(px(20.))));
+            match &self.scroll_handle {
+                Some(scroll_handle) => container.track_scroll(scroll_handle),
+                None => container,
+            }
+        }
+    }
+
+    #[crate::test]
+    fn children_prepainted_reports_children_of_a_tracked_scroll_container(cx: &mut TestAppContext) {
+        let expected = [px(0.), px(20.), px(40.)]
+            .map(|top| Bounds::new(point(px(0.), top), size(px(10.), px(20.))));
+
+        for scroll_handle in [None, Some(ScrollHandle::new())] {
+            let reported = Rc::new(RefCell::new(Vec::new()));
+            cx.add_window_view(|_, _| ScrollContainer {
+                scroll_handle: scroll_handle.clone(),
+                reported: reported.clone(),
+            });
+            assert_eq!(
+                *reported.borrow(),
+                expected,
+                "tracked: {}",
+                scroll_handle.is_some()
+            );
+            if let Some(scroll_handle) = scroll_handle {
+                assert_eq!(scroll_handle.bounds_for_item(2), Some(expected[2]));
+            }
+        }
     }
 }

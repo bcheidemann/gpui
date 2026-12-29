@@ -110,6 +110,11 @@ impl Arena {
         self.chunks.len() * self.chunk_size.get()
     }
 
+    /// Include worst-case padding because chunks are allocated with byte alignment.
+    pub(crate) fn fits_in_chunk<T>(&self) -> bool {
+        size_of::<T>() + align_of::<T>() - 1 <= self.chunk_size.get()
+    }
+
     /// Marks the start of a scope (e.g. a window draw) whose allocations must stay
     /// live until the scope ends, even if `clear` is called by a nested scope in
     /// the meantime.
@@ -150,11 +155,11 @@ impl Arena {
     fn force_clear(&mut self) {
         self.valid.set(false);
         self.valid = Rc::new(Cell::new(true));
-        self.elements.clear();
         for chunk_index in 0..=self.current_chunk_index {
             self.chunks[chunk_index].reset();
         }
         self.current_chunk_index = 0;
+        self.elements.clear();
     }
 
     #[inline(always)]
@@ -300,13 +305,13 @@ mod tests {
     #[test]
     fn test_arena_grow() {
         let mut arena = Arena::new(8);
-        arena.alloc(|| 1u64);
-        arena.alloc(|| 2u64);
+        arena.alloc(|| [1u8; 8]);
+        arena.alloc(|| [2u8; 8]);
 
         assert_eq!(arena.capacity(), 16);
 
-        arena.alloc(|| 3u32);
-        arena.alloc(|| 4u32);
+        arena.alloc(|| [3u8; 4]);
+        arena.alloc(|| [4u8; 4]);
 
         assert_eq!(arena.capacity(), 24);
     }
@@ -397,5 +402,27 @@ mod tests {
         arena.begin_scope();
         arena.end_scope();
         arena.end_scope();
+    }
+
+    #[test]
+    fn test_clear_resets_chunks_after_drop_panic() {
+        struct PanicOnDrop;
+        impl Drop for PanicOnDrop {
+            fn drop(&mut self) {
+                panic!("drop boom");
+            }
+        }
+
+        let mut arena = Arena::new(16);
+        arena.alloc(|| [0u8; 16]);
+        arena.alloc(|| PanicOnDrop);
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            arena.clear();
+        }));
+        assert!(result.is_err());
+
+        arena.alloc(|| [1u8; 16]);
+        assert_eq!(arena.capacity(), 16);
     }
 }
