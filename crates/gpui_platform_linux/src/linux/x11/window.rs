@@ -18,7 +18,7 @@ use x11rb::{
     connection::Connection,
     cookie::{Cookie, VoidCookie},
     errors::ConnectionError,
-    properties::{WmHints, WmSizeHints},
+    properties::{WmHints, WmSizeHints, WmSizeHintsSpecification},
     protocol::{
         sync,
         xinput::{self, ConnectionExt as _},
@@ -834,6 +834,15 @@ impl X11WindowState {
                 size_hints.min_size = Some(min_size_hint(size, scale_factor));
             }
             size_hints.max_size = Some((max_texture_size as i32, max_texture_size as i32));
+            // Window managers place a transient window over its parent unless told
+            // that its position is deliberate.
+            if params.owner.is_some() && params.kind == WindowKind::Normal {
+                size_hints.position = Some((
+                    WmSizeHintsSpecification::UserSpecified,
+                    bounds.origin.x.0,
+                    bounds.origin.y.0,
+                ));
+            }
             check_reply(
                 || {
                     format!(

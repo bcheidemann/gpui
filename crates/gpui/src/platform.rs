@@ -685,6 +685,14 @@ pub trait PlatformDisplay: Debug {
         self.bounds()
     }
 
+    /// The bounds of the physical monitors this display covers, in the same
+    /// coordinates as [`Self::bounds`]. More than one only where a display
+    /// spans several monitors, as an X11 screen does; monitors of unequal size
+    /// then leave parts of the display that are not visible anywhere.
+    fn monitor_bounds(&self) -> Vec<Bounds<Pixels>> {
+        vec![self.visible_bounds()]
+    }
+
     /// Get the default bounds for this display to place a window
     fn default_bounds(&self) -> Bounds<Pixels> {
         let bounds = self.bounds();
