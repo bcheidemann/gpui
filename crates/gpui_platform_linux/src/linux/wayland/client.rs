@@ -415,6 +415,8 @@ pub(crate) struct WaylandClientState {
     primary_data_offer: Option<DataOffer<ZwpPrimarySelectionOfferV1>>,
     cursor: Cursor,
     startup_activation_token: Option<String>,
+    /// The window of ours that was most recently asked to be raised.
+    latest_activation: Option<ObjectId>,
     /// The environment this connection was made in, without its activation token.
     graphical_environment: GraphicalEnvironment,
     /// Long-lived sources this client registered on the loop, removed when it drops.
@@ -557,8 +559,10 @@ pub(crate) enum PendingActivation {
     Uri(String),
     /// Path to open in the file explorer.
     Path(PathBuf),
-    /// A window from ourselves to raise.
+    /// A window from ourselves to raise, unless another one is asked for first.
     Window(ObjectId),
+    /// A window from ourselves to mark as demanding attention.
+    Attention(ObjectId),
 }
 
 impl WaylandClientState {
@@ -662,6 +666,14 @@ impl WaylandClientStatePtr {
 
     pub(super) fn get_serial(&self, kind: SerialKind) -> Serial {
         self.0.upgrade().unwrap().borrow().serial_tracker.get(kind)
+    }
+
+    /// Tokens arrive asynchronously, and after honouring one the compositor may refuse the
+    /// next, so only the last window asked for may use its token.
+    pub(super) fn set_latest_activation(&self, window: ObjectId) {
+        if let Some(client) = self.0.upgrade() {
+            client.borrow_mut().latest_activation = Some(window);
+        }
     }
 
     pub(super) fn activation_context(&self) -> Option<ActivationContext> {
@@ -1138,6 +1150,7 @@ impl WaylandConnection {
             primary_data_offer: None,
             cursor,
             startup_activation_token: activation_token,
+            latest_activation: None,
             graphical_environment: GraphicalEnvironment {
                 activation_token: None,
                 ..environment.clone()
@@ -1978,7 +1991,9 @@ impl Dispatch<xdg_activation_token_v1::XdgActivationTokenV1, PendingActivation>
                 PendingActivation::Path(path) => {
                     reveal_path_internal(executor, path.clone(), Some(token), environment)
                 }
-                PendingActivation::Window(window) => {
+                PendingActivation::Window(window)
+                    if state.latest_activation.as_ref() != Some(window) => {}
+                PendingActivation::Window(window) | PendingActivation::Attention(window) => {
                     let activation = state.globals.activation.clone();
                     if let (Some(window), Some(activation)) =
                         (get_window(&mut state, window), activation)

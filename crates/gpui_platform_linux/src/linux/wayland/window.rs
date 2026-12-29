@@ -1892,6 +1892,7 @@ impl PlatformWindow for WaylandWindow {
                 &state.globals.qh,
                 PendingActivation::Window(state.surface.id()),
             );
+            state.client.set_latest_activation(state.surface.id());
             token.set_app_id(app_id);
             // Without a recent press the compositor won't grant focus, but still request a
             // token: KWin and Mutter mark the window as demanding attention and end their
@@ -1919,7 +1920,7 @@ impl PlatformWindow for WaylandWindow {
         {
             let token = activation.get_activation_token(
                 &state.globals.qh,
-                PendingActivation::Window(state.surface.id()),
+                PendingActivation::Attention(state.surface.id()),
             );
             token.set_app_id(app_id);
             token.set_surface(&state.surface);
